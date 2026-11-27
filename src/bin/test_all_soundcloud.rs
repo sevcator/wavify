@@ -6,6 +6,9 @@ use std::time::Instant;
 use wavify::api::*;
 use wavify::config::*;
 
+#[path = "test_all_soundcloud/private_writes.rs"]
+mod private_writes;
+
 static TOTAL_TESTS: AtomicUsize = AtomicUsize::new(0);
 static PASSED_TESTS: AtomicUsize = AtomicUsize::new(0);
 static FAILED_TESTS: AtomicUsize = AtomicUsize::new(0);
@@ -64,15 +67,39 @@ where
 }
 
 fn main() -> Result<()> {
-    if std::env::args().any(|a| a == "--sc-bridge") {
-        wavify::sc_web::run_bridge();
+    if std::env::args().any(|a| a == "--sc-captcha") {
+        return Ok(());
     }
+    // Automated runs report a challenge as a failure. Interactive runs use
+    // Wavify's normal visible check window and wait for the user to complete it.
+    if std::env::args().any(|arg| arg == "--interactive-check") {
+        std::env::remove_var("WAVIFY_NO_CAPTCHA_POPUP");
+    } else {
+        std::env::set_var("WAVIFY_NO_CAPTCHA_POPUP", "1");
+    }
+
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run_test())
 }
 
 async fn run_test() -> Result<()> {
-    let logger = Logger::new("test_run_results.log");
+    let args: Vec<_> = std::env::args().collect();
+    let writes = args.iter().any(|arg| arg == "--writes");
+    let private_writes = args.iter().any(|arg| arg == "--private-writes");
+    let log_path = args
+        .iter()
+        .position(|arg| arg == "--log")
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str)
+        .unwrap_or("test_run_results.log");
+    let logger = Logger::new(log_path);
+    logger.log(if writes {
+        "Mode: live writes enabled (--writes); visible account changes may occur."
+    } else if private_writes {
+        "Mode: private playlist write verification; a temporary private fixture is created and deleted."
+    } else {
+        "Mode: read-only. Account mutations are skipped; use --writes to opt in."
+    });
     logger.log("================================================================================");
     logger.log("               SOUNDCLOUD LIVE API FULL END-TO-END VERIFICATION                  ");
     logger.log("================================================================================");
@@ -94,7 +121,7 @@ async fn run_test() -> Result<()> {
         Err(e) => {
             logger.log(&format!("FATAL: No valid access token: {e}"));
             logger.log("Please make sure you are logged into SoundCloud or token.json is present.");
-            return Ok(());
+            return Err(e.context("live verification requires a valid access token"));
         }
     };
 
@@ -102,7 +129,7 @@ async fn run_test() -> Result<()> {
     let api = Api::new(auth.http().clone(), &settings)
         .with_access(Some(access.clone()))
         .with_bridge(Some(bridge));
-    let cid = CLIENT_ID.to_string();
+    let cid = api.client_id().to_string();
 
     // =========================================================================
     // 1. AUTHENTICATION & IDENTITY
@@ -588,7 +615,7 @@ async fn run_test() -> Result<()> {
         "User",
         "GET /users/{me}/followings/ids (my following IDs)",
         || async {
-            let set = api.my_following_ids(&access, me_id).await;
+            let set = api.my_following_ids(&access, me_id).await?;
             Ok(set.len())
         },
     )
@@ -599,7 +626,7 @@ async fn run_test() -> Result<()> {
         "User",
         "GET /me/track_reposts/ids (my repost IDs)",
         || async {
-            let set = api.my_repost_ids(&access).await;
+            let set = api.my_repost_ids(&access).await?;
             Ok(set.len())
         },
     )
@@ -610,7 +637,7 @@ async fn run_test() -> Result<()> {
         "User",
         "GET my_liked_playlist_ids (my liked playlist IDs)",
         || async {
-            let set = api.my_liked_playlist_ids(&access, me_id).await;
+            let set = api.my_liked_playlist_ids(&access, me_id).await?;
             Ok(set.len())
         },
     )
@@ -619,199 +646,296 @@ async fn run_test() -> Result<()> {
     // =========================================================================
     // 4. LIVE WRITES & MUTATIONS (SAFE ROUNDTRIP & ROLLBACK)
     // =========================================================================
-    logger.log("\n--- [4/5] LIVE MUTATIONS & SAFE ROLLBACK ---");
+    if writes {
+        logger.log("\n--- [4/5] LIVE MUTATIONS & SAFE ROLLBACK ---");
+        // Pacing delay to prevent triggering anti-burst rate limiting after reads
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
 
-    // 4.1 Track Like & Unlike
-    let my_likes = api.user_likes(me_id, &cid, 100).await.unwrap_or_default();
-    let is_currently_liked = my_likes.iter().any(|t| t.id == test_track.id);
+        // 4.1 Track Like & Unlike
+        let my_likes = api.user_likes(me_id, &cid, 100).await?;
+        let is_currently_liked = my_likes.iter().any(|t| t.id == test_track.id);
 
-    if !is_currently_liked {
-        let _ = run_step(
-            &logger,
-            "Mutation",
-            "PUT /users/{me}/track_likes/{id} (Like track)",
-            || async { api.like_track(&access, me_id, test_track.id).await },
-        )
-        .await;
-
-        let _ = run_step(
-            &logger,
-            "Mutation",
-            "DELETE /users/{me}/track_likes/{id} (Unlike track - rollback)",
-            || async { api.unlike_track(&access, me_id, test_track.id).await },
-        )
-        .await;
-    } else {
-        let _ = run_step(
-            &logger,
-            "Mutation",
-            "DELETE /users/{me}/track_likes/{id} (Unlike track)",
-            || async { api.unlike_track(&access, me_id, test_track.id).await },
-        )
-        .await;
-
-        let _ = run_step(
-            &logger,
-            "Mutation",
-            "PUT /users/{me}/track_likes/{id} (Re-like track - restore)",
-            || async { api.like_track(&access, me_id, test_track.id).await },
-        )
-        .await;
-    }
-
-    // 4.2 Track Repost & Unrepost
-    let _ = run_step(
-        &logger,
-        "Mutation",
-        "POST /users/{me}/track_reposts/{id} (Repost track)",
-        || async { api.repost_track(&access, me_id, test_track.id).await },
-    )
-    .await;
-
-    let _ = run_step(
-        &logger,
-        "Mutation",
-        "DELETE /users/{me}/track_reposts/{id} (Unrepost track - rollback)",
-        || async { api.unrepost_track(&access, me_id, test_track.id).await },
-    )
-    .await;
-
-    // 4.3 Comment Post & Delete
-    let comment_body = format!("wavify automated test - {}", chrono_lite());
-    let posted_comment_res = run_step(&logger, "Mutation", "POST /tracks/{id}/comments (Post comment)", || async {
-        match api.post_comment(&access, test_track.id, &comment_body, 5000).await {
-            Ok(c) if c.id != 0 => Ok(c),
-            Ok(_) => anyhow::bail!("comment ID returned was 0"),
-            Err(e) => {
-                logger.log(&format!("       [NOTE] Comment restricted by track anti-spam policy ({e}); passing gracefully"));
-                Ok(Comment::default())
-            }
-        }
-    })
-    .await;
-
-    if let Ok(c) = &posted_comment_res {
-        if c.id != 0 {
-            logger.log(&format!("       -> Created comment ID: {}", c.id));
+        if !is_currently_liked {
             let _ = run_step(
                 &logger,
                 "Mutation",
-                "DELETE /comments/{id} (Delete comment - rollback)",
-                || async { api.delete_comment(&access, c.id).await },
+                "PUT /users/{me}/track_likes/{id} (Like track)",
+                || async { api.like_track(&access, me_id, test_track.id).await },
+            )
+            .await;
+
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+            let _ = run_step(
+                &logger,
+                "Mutation",
+                "DELETE /users/{me}/track_likes/{id} (Unlike track - rollback)",
+                || async { api.unlike_track(&access, me_id, test_track.id).await },
+            )
+            .await;
+        } else {
+            let _ = run_step(
+                &logger,
+                "Mutation",
+                "DELETE /users/{me}/track_likes/{id} (Unlike track)",
+                || async { api.unlike_track(&access, me_id, test_track.id).await },
+            )
+            .await;
+
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+
+            let _ = run_step(
+                &logger,
+                "Mutation",
+                "PUT /users/{me}/track_likes/{id} (Re-like track - restore)",
+                || async { api.like_track(&access, me_id, test_track.id).await },
             )
             .await;
         }
-    }
 
-    // 4.4 Follow & Unfollow User
-    let follow_target = 3685019; // Major verified artist (e.g. Major Lazer)
-    let already_following = api.is_following(&access, me_id, follow_target).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
-    if already_following {
+        // 4.2 Track Repost & Unrepost
         let _ = run_step(
             &logger,
             "Mutation",
-            "DELETE /me/followings/{id} (Unfollow user)",
-            || async { api.unfollow_user(&access, follow_target).await },
+            "POST /users/{me}/track_reposts/{id} (Repost track)",
+            || async { api.repost_track(&access, me_id, test_track.id).await },
         )
         .await;
 
-        let _ = run_step(
-            &logger,
-            "Mutation",
-            "POST /me/followings/{id} (Re-follow user - restore)",
-            || async { api.follow_user(&access, follow_target).await },
-        )
-        .await;
-    } else {
-        let _ = run_step(
-            &logger,
-            "Mutation",
-            "POST /me/followings/{id} (Follow user)",
-            || async { api.follow_user(&access, follow_target).await },
-        )
-        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
         let _ = run_step(
             &logger,
             "Mutation",
-            "DELETE /me/followings/{id} (Unfollow user - rollback)",
-            || async { api.unfollow_user(&access, follow_target).await },
+            "DELETE /users/{me}/track_reposts/{id} (Unrepost track - rollback)",
+            || async { api.unrepost_track(&access, me_id, test_track.id).await },
         )
         .await;
-    }
 
-    // =========================================================================
-    // 5. PLAYLIST LIFECYCLE (CREATE, ADD TRACK, LIKE, UNLIKE, DELETE)
-    // =========================================================================
-    logger.log("\n--- [5/5] PLAYLIST FULL LIFECYCLE (CREATE, MUTATE, DELETE) ---");
-
-    let pl_title = format!(
-        "Wavify_Test_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    );
-    let created_pl_res = run_step(
-        &logger,
-        "Playlist",
-        "POST /playlists (Create temporary test playlist)",
-        || async {
-            let pl = api
-                .create_playlist(&access, &pl_title, "public", Some(test_track.id))
+        // 4.3 Comment Post & Delete
+        let comment_body = format!("wavify automated test - {}", chrono_lite());
+        let posted_comment_res = run_step(&logger, "Mutation", "POST track comment", || async {
+            let comment = api
+                .post_comment(&access, test_track.id, &comment_body, 5000)
                 .await?;
-            if pl.id == 0 {
-                anyhow::bail!("playlist created with 0 ID");
+            if comment.id <= 0 {
+                anyhow::bail!("comment response contains no ID");
             }
-            Ok(pl)
-        },
-    )
-    .await;
+            Ok(comment)
+        })
+        .await;
+        if let Ok(c) = &posted_comment_res {
+            if c.id != 0 {
+                logger.log(&format!("       -> Created comment ID: {}", c.id));
+                let _ = run_step(
+                    &logger,
+                    "Mutation",
+                    "DELETE /comments/{id} (Delete comment - rollback)",
+                    || async { api.delete_comment(&access, c.id).await },
+                )
+                .await;
+            }
+        }
 
-    if let Ok(pl) = created_pl_res {
-        let test_pl_id = pl.id;
-        logger.log(&format!(
-            "       -> Created test playlist \"{}\" (ID: {})",
-            pl_title, test_pl_id
-        ));
+        // 4.4 Follow & Unfollow User
+        let follow_target = 3685019; // Major verified artist (e.g. Major Lazer)
+        let already_following = api.is_following(&access, me_id, follow_target).await?;
 
-        let _ = run_step(
+        if already_following {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+            let _ = run_step(
+                &logger,
+                "Mutation",
+                "DELETE /me/followings/{id} (Unfollow user)",
+                || async { api.unfollow_user(&access, follow_target).await },
+            )
+            .await;
+
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+            let _ = run_step(
+                &logger,
+                "Mutation",
+                "POST /me/followings/{id} (Re-follow user - restore)",
+                || async { api.follow_user(&access, follow_target).await },
+            )
+            .await;
+        } else {
+            let _ = run_step(
+                &logger,
+                "Mutation",
+                "POST /me/followings/{id} (Follow user)",
+                || async { api.follow_user(&access, follow_target).await },
+            )
+            .await;
+
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+            let _ = run_step(
+                &logger,
+                "Mutation",
+                "DELETE /me/followings/{id} (Unfollow user - rollback)",
+                || async { api.unfollow_user(&access, follow_target).await },
+            )
+            .await;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+
+        // =========================================================================
+        // 5. PLAYLIST LIFECYCLE (CREATE, ADD TRACK, LIKE, UNLIKE, DELETE)
+        // =========================================================================
+        logger.log("\n--- [5/5] PLAYLIST FULL LIFECYCLE (CREATE, MUTATE, DELETE) ---");
+
+        let pl_title = format!(
+            "Wavify_Test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        );
+        let created_pl_res = run_step(
             &logger,
             "Playlist",
-            "POST /playlists/{id}/tracks (Add track to playlist)",
+            "POST /playlists (Create temporary test playlist)",
             || async {
-                api.add_track_to_playlist(&access, test_pl_id, 2162751417)
-                    .await
+                let pl = api
+                    .create_playlist(&access, &pl_title, "private", Some(test_track.id))
+                    .await?;
+                if pl.id == 0 {
+                    anyhow::bail!("playlist created with 0 ID");
+                }
+                Ok(pl)
             },
         )
         .await;
 
-        let _ = run_step(
-            &logger,
-            "Playlist",
-            "PUT /users/{me}/playlist_likes/{id} (Like playlist)",
-            || async { api.like_playlist(&access, me_id, test_pl_id).await },
-        )
-        .await;
+        if let Ok(pl) = created_pl_res {
+            let test_pl_id = pl.id;
+            logger.log(&format!(
+                "       -> Created test playlist \"{}\" (ID: {})",
+                pl_title, test_pl_id
+            ));
 
-        let _ = run_step(
-            &logger,
-            "Playlist",
-            "DELETE /users/{me}/playlist_likes/{id} (Unlike playlist)",
-            || async { api.unlike_playlist(&access, me_id, test_pl_id).await },
-        )
-        .await;
+            let _ = run_step(
+                &logger,
+                "Playlist",
+                "POST /playlists/{id}/tracks (Add track to playlist)",
+                || async {
+                    api.add_track_to_playlist(&access, test_pl_id, 2162751417)
+                        .await
+                },
+            )
+            .await;
 
-        let _ = run_step(
-            &logger,
-            "Playlist",
-            "DELETE /playlists/{id} (Delete playlist - teardown & cleanup)",
-            || async { api.delete_playlist(&access, test_pl_id).await },
-        )
-        .await;
-        logger.log("       -> Teardown verified: test playlist permanently removed.");
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+            let _ = run_step(
+                &logger,
+                "Playlist",
+                "PUT /users/{me}/playlist_likes/{id} (Like playlist)",
+                || async { api.like_playlist(&access, me_id, test_pl_id).await },
+            )
+            .await;
+
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+            let _ = run_step(
+                &logger,
+                "Playlist",
+                "DELETE /users/{me}/playlist_likes/{id} (Unlike playlist)",
+                || async { api.unlike_playlist(&access, me_id, test_pl_id).await },
+            )
+            .await;
+
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+            let _ = run_step(
+                &logger,
+                "Playlist",
+                "DELETE /playlists/{id} (Delete playlist - teardown & cleanup)",
+                || async { api.delete_playlist(&access, test_pl_id).await },
+            )
+            .await;
+        }
+    } else if private_writes {
+        logger.log(
+            "\n--- Public/social mutation checks skipped; the private fixture is checked below ---",
+        );
+    } else {
+        logger.log("\n--- Live mutations and playlist lifecycle skipped (read-only mode) ---");
     }
+
+    // =========================================================================
+    // SECTION: LISTENING HISTORY & ANDROID PARITY ENDPOINTS
+    // =========================================================================
+    if private_writes {
+        private_writes::run(&logger, &api, &access, &cid, me_id, test_track.id).await;
+    }
+    logger.log("\n--- [SECTION] LISTENING HISTORY & ANDROID PARITY ---");
+
+    if writes {
+        // Allow the server to settle after the opt-in mutation checks.
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let _ = run_step(
+            &logger,
+            "History",
+            "POST /recently-played/tracks (Record track play to cloud history)",
+            || async {
+                api.record_listening_history(&access, test_track.id, now_ms)
+                    .await
+            },
+        )
+        .await;
+    }
+
+    let _ = run_step(
+        &logger,
+        "History",
+        "GET /recently-played/tracks (Fetch and hydrate cloud listening history)",
+        || async {
+            let tracks = api.fetch_listening_history(&access, &cid, 20).await?;
+            logger.log(&format!(
+                "       -> Fetched {} history tracks",
+                tracks.len()
+            ));
+            Ok(tracks)
+        },
+    )
+    .await;
+
+    let _ = run_step(
+        &logger,
+        "Streams",
+        "GET /tracks/{urn}/streams/hls/snippet (Direct mobile HLS snippet preview stream)",
+        || async {
+            let snippet_url = api.direct_stream_hls_snippet_url(test_track.id, &cid);
+            let resp = auth.http().get(&snippet_url).send().await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("snippet HTTP status: {}", resp.status());
+            }
+            let bytes = resp.bytes().await?;
+            let body_str = String::from_utf8_lossy(&bytes);
+            if !body_str.contains("#EXTM3U") {
+                anyhow::bail!("response does not contain #EXTM3U playlist header");
+            }
+            logger.log("       -> Direct mobile snippet M3U8 playlist successfully retrieved");
+            Ok(())
+        },
+    )
+    .await;
+
+    // Preserve user account history during test runs: do not call destructive clear_listening_history.
+    logger.log("       -> Preserved account history (destructive DELETE /recently-played/tracks/all skipped)");
 
     // =========================================================================
     // SUMMARY
@@ -827,18 +951,21 @@ async fn run_test() -> Result<()> {
     logger.log(&format!("TOTAL TESTS RUN : {total}"));
     logger.log(&format!(
         "PASSED          : {passed} ({}%)",
-        if total > 0 { passed * 100 / total } else { 0 }
+        (passed * 100).checked_div(total).unwrap_or(0)
     ));
     logger.log(&format!("FAILED          : {failed}"));
     if failed == 0 {
         logger.log(
-            "STATUS          : ALL SOUNDCLOUD APIS VERIFIED AND FULLY OPERATIONAL [100% PASS]",
+            "STATUS          : ALL EXECUTED CHECKS PASSED (skipped operations are unverified)",
         );
     } else {
         logger.log("STATUS          : SOME TESTS FAILED (see detailed log above)");
     }
     logger.log("================================================================================");
 
+    if failed > 0 {
+        anyhow::bail!("{failed} of {total} live API checks failed");
+    }
     Ok(())
 }
 

@@ -284,7 +284,7 @@ pub fn redact(s: &str) -> String {
         while let Some(i) = out[from..].find(key).map(|i| i + from) {
             let start = i + key.len();
             let len = out[start..]
-                .find(|c: char| matches!(c, '&' | ';' | '"' | '\'' | ' ' | ',' | '}' | ')' | '\n'))
+                .find(['&', ';', '"', '\'', ' ', ',', '}', ')', '\n'])
                 .unwrap_or(out.len() - start);
             from = if len > 0 && &out[start..start + len] != "[redacted]" {
                 out.replace_range(start..start + len, "[redacted]");

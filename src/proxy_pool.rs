@@ -12,7 +12,7 @@
 //! OAuth token or the session cookies.
 
 use crate::api::{Api, StreamSource, Track};
-use crate::config::{config_dir, Settings, CLIENT_ID};
+use crate::config::{config_dir, Settings};
 use anyhow::{bail, Result};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashSet;
@@ -46,6 +46,9 @@ const KEEP_GOOD: usize = 16;
 /// an anonymous SoundCloud request has proven the route works. Recheck every
 /// few minutes so a Tor exit or other proxy that went stale is not trusted.
 const CONFIGURED_PROXY_CHECK_TTL: Duration = Duration::from_secs(5 * 60);
+/// Failed reachability checks should only be cached very briefly so momentary
+/// network hiccups or immediate retries are not locked out.
+const DIRECT_SOUNDCLOUD_FAILURE_TTL: Duration = Duration::from_secs(3);
 
 static VERIFIED_CONFIGURED_PROXY: std::sync::Mutex<Option<(String, Instant)>> =
     std::sync::Mutex::new(None);
@@ -84,7 +87,13 @@ impl Pool {
 
     fn save_good(&self) {
         if let Ok(j) = serde_json::to_string(&self.good) {
-            let _ = std::fs::write(good_path(), j);
+            let path = good_path();
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, j).is_ok()
+                && std::fs::rename(&tmp, &path).is_err()
+            {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -140,22 +149,75 @@ pub fn configured_proxy_is_verified(proxy: &str) -> bool {
 }
 
 async fn probe_soundcloud(client: reqwest::Client) -> Result<()> {
-    let response = client
-        .get("https://soundcloud.com/robots.txt")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?;
-    let status = response.status();
-    let host = response
-        .url()
-        .host_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !status.is_success() || !(host == "soundcloud.com" || host.ends_with(".soundcloud.com")) {
-        bail!("SoundCloud probe returned HTTP {status} from {host}");
+    let endpoints = [
+        "https://api-v2.soundcloud.com/versions",
+        "https://soundcloud.com/robots.txt",
+    ];
+    let mut last_err = None;
+    for endpoint in endpoints {
+        match client
+            .get(endpoint)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(response) => {
+                let status = response.status();
+                let host = response
+                    .url()
+                    .host_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                // Even 401 Unauthorized from api-v2 or 200/403 from soundcloud.com
+                // means the server is reachable over the network and replied.
+                if (status.is_success() || status.as_u16() == 401 || status.as_u16() == 403)
+                    && (host == "soundcloud.com" || host.ends_with(".soundcloud.com"))
+                {
+                    return Ok(());
+                }
+                last_err = Some(anyhow::anyhow!(
+                    "SoundCloud probe returned HTTP {status} from {host}"
+                ));
+            }
+            Err(e) => {
+                last_err = Some(e.into());
+            }
+        }
     }
-    let _ = response.bytes().await?;
-    Ok(())
+    if let Some(e) = last_err {
+        return Err(e);
+    }
+    bail!("SoundCloud probe returned invalid response");
+}
+
+/// Reset cached SoundCloud reachability and verified proxy state so the next check
+/// is guaranteed to test live network connectivity.
+pub fn invalidate_reachability_cache() {
+    if let Ok(mut check) = DIRECT_SOUNDCLOUD_CHECK.lock() {
+        *check = None;
+    }
+    if let Ok(mut verified) = VERIFIED_CONFIGURED_PROXY.lock() {
+        *verified = None;
+    }
+}
+
+/// Whether an error string describes a network-layer reachability failure to SoundCloud.
+pub fn is_network_or_reachability_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("timed out")
+        || m.contains("timeout")
+        || m.contains("connection refused")
+        || m.contains("connection reset")
+        || m.contains("connection closed")
+        || m.contains("failed to lookup address")
+        || m.contains("dns error")
+        || m.contains("no such host is known")
+        || m.contains("network is unreachable")
+        || m.contains("os error 10060") // WSAETIMEDOUT
+        || m.contains("os error 10061") // WSAECONNREFUSED
+        || m.contains("os error 10054") // WSAECONNRESET
+        || m.contains("os error 10051") // WSAENETUNREACH
+        || m.contains("os error 10065") // WSAEHOSTUNREACH
 }
 
 /// Check the direct route once per TTL, without sending account data. This
@@ -163,15 +225,20 @@ async fn probe_soundcloud(client: reqwest::Client) -> Result<()> {
 pub async fn soundcloud_reachable_directly() -> bool {
     if let Ok(check) = DIRECT_SOUNDCLOUD_CHECK.lock() {
         if let Some((reachable, checked)) = check.as_ref() {
-            if checked.elapsed() < CONFIGURED_PROXY_CHECK_TTL {
+            let ttl = if *reachable {
+                CONFIGURED_PROXY_CHECK_TTL
+            } else {
+                DIRECT_SOUNDCLOUD_FAILURE_TTL
+            };
+            if checked.elapsed() < ttl {
                 return *reachable;
             }
         }
     }
     let client = reqwest::Client::builder()
         .user_agent(crate::config::USER_AGENT)
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
         .build();
     let reachable = match client {
         Ok(client) => probe_soundcloud(client).await.is_ok(),
@@ -209,8 +276,10 @@ pub async fn verify_configured_proxy(proxy: &str) -> Result<()> {
 /// The track's stream as seen through `proxy`, anonymously.
 async fn resolve_through(proxy: &str, track_id: i64, quality: &str) -> Result<StreamSource> {
     let http = client_via(proxy)?;
-    let api = Api::new(http, &Settings::default()).anonymous();
-    api.resolve_stream(track_id, CLIENT_ID, quality).await
+    let settings = Settings::load();
+    let api = Api::new(http, &settings).anonymous();
+    let cid = api.client_id().to_string();
+    api.resolve_stream(track_id, &cid, quality).await
 }
 
 /// Fresh candidates from every list source (fetched over the user's normal
@@ -280,7 +349,7 @@ pub async fn resolve_via_proxies(track_id: i64, quality: &str) -> Result<(Stream
     let candidates = {
         let mut guard = POOL.lock().await;
         let pool = guard.get_or_insert_with(Pool::default);
-        let stale = pool.fetched_at.map_or(true, |t| t.elapsed() > LIST_TTL);
+        let stale = pool.fetched_at.is_none_or(|t| t.elapsed() > LIST_TTL);
         if stale || pool.candidates.is_empty() {
             let skip: HashSet<String> = pool.bad.iter().chain(pool.good.iter()).cloned().collect();
             drop(guard);
@@ -368,7 +437,7 @@ pub async fn search_tracks_via_proxies(
         let pool = guard.get_or_insert_with(Pool::default);
         pool.load_good();
         let stale =
-            pool.fetched_at.map_or(true, |t| t.elapsed() > LIST_TTL) || pool.candidates.is_empty();
+            pool.fetched_at.is_none_or(|t| t.elapsed() > LIST_TTL) || pool.candidates.is_empty();
         let good = pool.good.clone();
         let candidates = if stale {
             Vec::new()

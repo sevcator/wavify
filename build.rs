@@ -15,9 +15,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("wavify-icon.res");
     let ico = std::fs::read("assets/icon/wavify.ico").expect("read assets/icon/wavify.ico");
     let res = ico_to_res(&ico).expect("assets/icon/wavify.ico is not an icon");
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("wavify-icon.res");
     std::fs::write(&out, res).expect("write the icon resource");
     println!("cargo:rustc-link-arg-bin=wavify={}", out.display());
 }
@@ -70,7 +70,7 @@ fn push_entry(res: &mut Vec<u8>, kind: u16, name: u16, data: &[u8], flags: u16, 
     res.extend(0u32.to_le_bytes()); // version
     res.extend(0u32.to_le_bytes()); // characteristics
     res.extend(data);
-    while res.len() % 4 != 0 {
+    while !res.len().is_multiple_of(4) {
         res.push(0);
     }
 }

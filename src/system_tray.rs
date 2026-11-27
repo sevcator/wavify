@@ -115,6 +115,7 @@ fn tray_thread(action_tx: Sender<TrayAction>, ready: mpsc::SyncSender<Result<isi
         .unwrap_or_else(|p| p.into_inner()) = None;
 }
 
+#[allow(clippy::manual_dangling_ptr)]
 unsafe fn create_tray_window() -> Result<HWND, String> {
     let instance = GetModuleHandleW(std::ptr::null());
     if instance.is_null() {

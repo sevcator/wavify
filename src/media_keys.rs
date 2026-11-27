@@ -55,8 +55,8 @@ mod hook {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-        HC_ACTION, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP,
+        UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
+        WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     const VK_MEDIA_NEXT_TRACK: u32 = 0xB0;
@@ -87,6 +87,8 @@ mod hook {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            UnhookWindowsHookEx(hook);
+            HOOKED.store(false, Ordering::SeqCst);
         });
     }
 

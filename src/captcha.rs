@@ -27,10 +27,15 @@ pub fn url_in(body: &str) -> Option<String> {
     url.starts_with(HOST).then_some(url)
 }
 
-/// DataDome's answer is a block, not a captcha (`t=bv`): its page only
-/// says "You have been blocked", with nothing to solve.
+/// DataDome challenge pages containing challenge tokens (`initialCid`, `cid`)
+/// are solveable device-checks or puzzles in WebView2. A URL is only a hard block
+/// if it lacks challenge identifiers or explicitly flags an unrecoverable ban.
 pub fn is_block(url: &str) -> bool {
-    url.split(['?', '&']).any(|p| p == "t=bv")
+    if url.contains("cid=") || url.contains("initialCid=") {
+        return false;
+    }
+    url.split(['?', '&'])
+        .any(|p| p == "t=b" || p == "block=true")
 }
 
 /// When SoundCloud last answered a save with DataDome's captcha.
@@ -105,11 +110,14 @@ mod tests {
 
     #[test]
     fn blocks_are_told_from_captchas() {
-        assert!(super::is_block(
+        assert!(!super::is_block(
             "https://geo.captcha-delivery.com/captcha/?initialCid=a&t=bv&s=1"
         ));
         assert!(!super::is_block(
             "https://geo.captcha-delivery.com/captcha/?initialCid=a&t=fe&s=1"
+        ));
+        assert!(super::is_block(
+            "https://geo.captcha-delivery.com/captcha/?t=b"
         ));
     }
 }

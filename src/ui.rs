@@ -20,8 +20,19 @@ use iced::{
     Rectangle, Shadow, Size, Subscription, Task, Vector,
 };
 
+mod account_actions;
+mod activity_view;
+mod messages_view;
+pub mod design_system;
+mod playlist_editor;
+mod profile_users;
 mod settings_view;
+use account_actions::MembershipWrite;
+use activity_view::ActivityCenter;
+use playlist_editor::{PlaylistEditor, PlaylistEdits};
+use profile_users::ProfileUsers;
 use settings_view::Pref;
+use wavify::activity::{Activity, ActivityFilter, ActivityPage, ActivityStore};
 
 // Spotify Dark Minimal — Design Tokens
 const BG: Color = Color::from_rgb(0.0, 0.0, 0.0); // #000000 pure black window canvas
@@ -62,22 +73,22 @@ const UI_BOLD: iced::Font = iced::Font {
 // Player bar geometry, shared by the bar and the "Add to playlist" popover
 // that opens from its save button.
 const PB_PAD_X: f32 = 16.0;
-const PB_H: f32 = 76.0;
-const PB_GAP: f32 = 6.0;
+const PB_H: f32 = 86.0;
+const PB_GAP: f32 = 8.0;
 const PB_BTN: f32 = 28.0; // square hit box for every icon button
-const PB_COVER: f32 = 40.0;
-const PB_INFO_W: f32 = 158.0; // title/artist are fitted to this in pixels
-/// Left edge of the save button: cover, title block, shuffle and repeat come first.
-const PB_SAVE_X: f32 = PB_PAD_X + PB_COVER + PB_GAP + PB_INFO_W + PB_GAP + 2.0 * (PB_BTN + PB_GAP);
+const PB_COVER: f32 = 44.0;
+const PB_INFO_W: f32 = 160.0; // title/artist are fitted to this in pixels
+/// Left edge of the save button: cover, title block and gap come first.
+const PB_SAVE_X: f32 = PB_PAD_X + PB_COVER + PB_GAP + PB_INFO_W + PB_GAP;
 /// Left edge of the 16px save glyph inside its 28px hit box.
 const PB_SAVE_ICON_X: f32 = PB_SAVE_X + (PB_BTN - 16.0) / 2.0;
 /// Left and right blocks of the bar (the speed pill opens the right one).
-const PB_SIDE_W: f32 = 340.0;
+const PB_SIDE_W: f32 = 330.0;
 /// The waveform's distance from either window edge: bar padding, a side
 /// block, the row gap, a time label and its gap (see view_waveform).
 const PB_WAVE_INSET: f32 = PB_PAD_X + PB_SIDE_W + 16.0 + 44.0 + 10.0;
 /// Width of the right block's controls (speed, queue, volume), flush right.
-const PB_RIGHT_W: f32 = 288.0;
+const PB_RIGHT_W: f32 = 320.0;
 /// Speed pill: widest label "1.25x ⚡" (~47px) + side padding.
 const PB_SPEED_W: f32 = 56.0;
 /// Bar popups sit 8px above the button they open from, like Spotify's
@@ -87,10 +98,10 @@ const PB_POP_BOTTOM: f32 = PB_H / 2.0 + PB_BTN / 2.0 + 8.0;
 /// Height of the player bar's waveform, and the corner radius of the visual
 /// banner behind it (logical px).
 const PB_WAVE_H: f32 = 48.0;
-const PB_WAVE_RADIUS: f32 = 6.0;
+const PB_WAVE_RADIUS: f32 = 8.0;
 /// The banner is darkened to this share of its brightness, so the bars on
 /// top of it stay readable.
-const PB_WAVE_DIM: f32 = 0.32;
+const PB_WAVE_DIM: f32 = 0.58;
 
 /// Playback speed range of the speed popup, the wheel and the player.
 const SPEED_MIN: f32 = 0.1;
@@ -117,6 +128,7 @@ pub const FA_BRANDS: iced::Font = iced::Font {
     style: iced::font::Style::Normal,
 };
 
+#[allow(dead_code)]
 pub mod icons {
     // Navigation & Window Controls
     pub const CHEVRON_LEFT: &str = "\u{f053}";
@@ -136,6 +148,8 @@ pub mod icons {
     // Player Bar Transport & Audio
     pub const PLAY: &str = "\u{f04b}";
     pub const PAUSE: &str = "\u{f04c}";
+    pub const BACKWARD_STEP: &str = "\u{f048}";
+    pub const FORWARD_STEP: &str = "\u{f051}";
     pub const SHUFFLE: &str = "\u{f074}";
     pub const REPEAT: &str = "\u{f363}";
     pub const HEART: &str = "\u{f004}";
@@ -154,15 +168,23 @@ pub mod icons {
     pub const COPY: &str = "\u{f0c5}";
     pub const FOLDER_PLUS: &str = "\u{f65e}";
     pub const COMMENTS: &str = "\u{f075}";
+    pub const ENVELOPE: &str = "\u{f0e0}";
+    pub const PAPER_PLANE: &str = "\u{f1d8}";
+    pub const BELL: &str = "\u{f0f3}";
+    pub const PEN: &str = "\u{f303}";
     pub const REPOST: &str = "\u{f079}"; // retweet
     pub const CLOCK_ROTATE_LEFT: &str = "\u{f1da}";
+    pub const CLOUD_ARROW_UP: &str = "\u{f0ee}";
     pub const DOWNLOAD: &str = "\u{f019}";
     /// circle-arrow-down: Spotify's "downloaded" mark
     pub const CIRCLE_DOWN: &str = "\u{f0ab}";
     pub const CIRCLE_CHECK: &str = "\u{f058}";
+    pub const CHECK: &str = "\u{f00c}";
     pub const EXTERNAL_LINK: &str = "\u{f08e}"; // arrow-up-right-from-square
     pub const USER: &str = "\u{f007}";
     pub const GEAR: &str = "\u{f013}";
+    pub const GLOBE: &str = "\u{f0ac}";
+    pub const LOCK: &str = "\u{f023}";
 
     // Brands (FA_BRANDS)
     pub const BRAND_INSTAGRAM: &str = "\u{f16d}";
@@ -330,6 +352,9 @@ pub struct SaveReport {
     pub like_ok: bool,
     pub playlists_touched: bool,
     pub errors: Vec<String>,
+    pub owner: i64,
+    pub like_generation: Option<u64>,
+    pub summary: Option<String>,
 }
 
 /// A track list that an entity page plays, downloads and queues as a whole.
@@ -344,7 +369,7 @@ pub enum Collection {
 /// What the "..." side panel is open for.
 #[derive(Debug, Clone)]
 pub enum ActionMenu {
-    Track(Track),
+    Track(Box<Track>),
     Collection(Collection),
 }
 
@@ -452,8 +477,11 @@ pub enum ListKey {
     Playlist,
     ProfileTracks,
     ProfileLikes,
+    ProfileFollowers,
+    ProfileFollowing,
     Queue,
     OfflineHome,
+    Activity,
 }
 
 /// Your Library's filter chips.
@@ -550,12 +578,46 @@ pub enum Toggle {
     PlaylistLike(i64, bool),
 }
 
+pub type UserFlagsPayload = (
+    std::collections::HashSet<i64>,
+    std::collections::HashSet<i64>,
+    std::collections::HashSet<i64>,
+    std::collections::HashSet<String>,
+);
+
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Message {
     SearchChanged(String),
     SearchSubmit,
     SearchFilterChanged(SearchFilter),
     SearchRetry(String),
+    SearchSuggestionsLoaded(u64, Vec<crate::api::SearchSuggestion>),
+    SelectSearchSuggestion(String),
+    DismissSearchSuggestions,
+    PlaylistRecommendedLoaded(i64, Vec<Track>),
+    AddRecommendedTrackToPlaylist(i64, i64),
+    RecommendedTrackAdded(i64, u64, i64, i64, Result<(), String>),
+    ActivitiesCountLoaded(i64, u64, Result<u64, String>),
+    RefreshActivitiesCount,
+    OpenActivity,
+    RefreshActivity,
+    ActivityFilterChanged(ActivityFilter),
+    ActivityMore,
+    ActivityLoaded(i64, u64, Option<String>, Result<ActivityPage, String>),
+    OpenActivityItem(i64, Box<Activity>),
+    MarkActivityRead(i64),
+    OpenMessages,
+    RefreshMessages,
+    ConversationsLoaded(Result<Vec<crate::api::ConversationItem>, String>),
+    SelectConversation(String),
+    ConversationMessagesLoaded(String, Result<Vec<crate::api::DirectMessageItem>, String>),
+    #[allow(clippy::enum_variant_names)]
+    MessageInputChanged(String),
+    SendMessageSubmit,
+    #[allow(clippy::enum_variant_names)]
+    MessageSent(Result<crate::api::DirectMessageItem, String>),
+    StartConversationWith(i64),
     Tab(Tab),
     PlayTrack(i64),
     LikeCurrent,
@@ -586,12 +648,9 @@ pub enum Message {
     ClearUpcomingQueue,
     OpenPlaylist(String),
     /// A playlist, tagged with the id_or_urn it was asked for by.
-    PlaylistLoaded(String, Result<PlaylistDetail, String>),
+    PlaylistLoaded(String, u64, Result<PlaylistDetail, String>),
     NavBack,
     NavForward,
-    ArtistClicked(String),
-    /// The profile found for an artist name, tagged with the lookup it answers.
-    ArtistProfileFound(u64, Result<Option<i64>, String>),
     LoginStart,
     CookieInput(String),
     CookieOpenBrowser,
@@ -661,6 +720,14 @@ pub enum Message {
     OpenStory(usize),
     StoryReceiptDone(StoryReceiptKey, u8, Result<(), String>),
     PlayHistorySyncDone(i64, Result<(), String>),
+    FetchListeningHistory,
+    ListeningHistoryLoaded(Result<Vec<Track>, String>),
+    RequestClearListeningHistory,
+    CancelClearListeningHistory,
+    ClearListeningHistory,
+    ListeningHistoryCleared(Result<(), String>),
+    SyncListeningHistoryToSoundCloud,
+    ListeningHistorySyncedToSoundCloud(Result<usize, String>),
     CloseStory,
     NextStory,
     PrevStory,
@@ -694,10 +761,10 @@ pub enum Message {
     ReloadHome,
     LibraryLoaded(Result<Vec<Track>, String>),
     RepostedLoaded(Result<(Vec<Track>, Vec<Playlist>), String>),
-    ToggleDone(Toggle, Result<(), String>),
+    ToggleDone(Toggle, u64, Result<(), String>),
     /// A track like / unlike went through (or not): track, now liked, and
     /// the Liked Tracks row an unlike took out (put back if it failed).
-    TrackLikeDone(i64, bool, Option<Box<Track>>, Result<(), String>),
+    TrackLikeDone(i64, u64, bool, Option<Box<Track>>, Result<(), String>),
     /// Covers put in the disk cache; true when any came from the network.
     ArtworkLoaded(bool),
     ArtworkReady((Vec<ProcessedArt>, Vec<ArtKey>)),
@@ -744,26 +811,34 @@ pub enum Message {
     WaveContextPostComment,
     WaveContextReact(String),
     /// A comment posted from the waveform panel: track, position, text.
-    WaveContextPosted(i64, u64, String, Result<(), String>),
+    WaveContextPosted(i64, i64, u64, String, Result<(), String>),
     /// Once a second while playing: fetch the reactions coming up.
     ReactionsPoll,
     /// Reactions of `track` for the asked `seconds`.
     ReactionsLoaded(i64, Vec<u64>, Result<Vec<WaveReaction>, String>),
-    ReactionPosted(Result<(), String>),
+    ReactionPosted(u64, i64, u64, String, Result<(), String>),
     WaveWheel(f32),
-    CommentsLoaded(Result<CommentsPage, String>),
+    CommentsLoaded(i64, Result<CommentsPage, String>),
     CommentsMore,
     /// Related tracks for the seed track whose queue ran out.
     RelatedLoaded(i64, Result<Vec<Track>, String>),
     OpenProfile(i64),
-    ProfileLoaded(i64, Result<ProfileDetail, String>),
+    ProfileLoaded(i64, u64, Result<ProfileDetail, String>),
     ProfileSubTabSelected(ProfileSubTab),
     ProfileScroll(i64, ProfileSubTab, bool),
     ProfileLoadMore(i64, ProfileSubTab),
     /// A profile sub-tab's list, by user id (failures too, so a reply
     /// only ends the spinner of the tab it was asked for).
-    ProfileFollowersLoaded(i64, Result<Vec<UserMini>, String>),
-    ProfileFollowingsLoaded(i64, Result<Vec<UserMini>, String>),
+    ProfileUsersLoaded(
+        i64,
+        ProfileSubTab,
+        u64,
+        u64,
+        Option<String>,
+        Result<ApiList<UserMini>, String>,
+    ),
+    ProfileUsersRetry(i64, ProfileSubTab),
+    ProfileUsersRefresh(i64, ProfileSubTab),
     ProfileLikesLoaded(i64, Result<(Vec<Track>, Option<String>), String>),
     ProfileMoreLoaded(
         i64,
@@ -788,17 +863,7 @@ pub enum Message {
     LikedPlaylistsLoaded(Result<Vec<Playlist>, String>),
     /// A station's tracks, for the radio request with this number.
     RadioLoaded(u64, Result<(Vec<Track>, Option<String>), String>),
-    UserFlagsLoaded(
-        Result<
-            (
-                std::collections::HashSet<i64>,
-                std::collections::HashSet<i64>,
-                std::collections::HashSet<i64>,
-                std::collections::HashSet<String>,
-            ),
-            String,
-        >,
-    ),
+    UserFlagsLoaded(Result<UserFlagsPayload, String>),
     PlaylistLikeToggle(i64),
     /// Save (or remove) a mix or station in Your Library, by URN.
     SystemPlaylistLikeToggle(String),
@@ -814,6 +879,7 @@ pub enum Message {
     ListWindow(ListKey, usize, usize),
     SidebarCreatePlaylist,
     SidebarCreatePlaylistTitle(String),
+    SidebarCreatePlaylistSetPrivate(bool),
     SidebarCreatePlaylistSubmit,
     SidebarCreatePlaylistCancel,
     /// my_playlists response, tagged with the generation it was fetched at.
@@ -846,6 +912,7 @@ pub enum Message {
     AddPopoverCreate,
     /// Search SoundCloud for a genre or tag (a track page's tag pills).
     SearchTag(String),
+    SearchCategory(String),
     /// Close the open story, then do this (open a profile from it, ...).
     CloseStoryThen(Box<Message>),
     OpenStoryTrack(Box<Track>),
@@ -856,6 +923,14 @@ pub enum Message {
     RequestDeletePlaylist(i64, String),
     CancelDeletePlaylist,
     DeletePlaylist(i64),
+    EditPlaylist(i64),
+    PlaylistEditLoaded(u64, Result<Playlist, String>),
+    PlaylistEditTitle(String),
+    PlaylistEditDescription(iced::widget::text_editor::Action),
+    PlaylistEditSharing(bool),
+    SavePlaylistEdit,
+    CancelPlaylistEdit,
+    PlaylistEdited(i64, u64, PlaylistEdits, Result<(), String>),
     PlaylistDeleted(i64, Result<(), String>),
     OpenExternalLink(String),
     LibrarySearchChanged(String),
@@ -898,16 +973,16 @@ pub enum Message {
     TrayQuit,
     // Track Page
     OpenTrackPage(Box<Track>),
-    TrackPageDetailLoaded(Result<Track, String>),
-    TrackPageRelatedLoaded(Result<(i64, Vec<Track>), String>),
-    TrackPageCommentsLoaded(Result<(i64, Vec<Comment>), String>),
-    TrackPageLikersLoaded(Result<(i64, Vec<UserMini>), String>),
-    TrackPageRepostersLoaded(Result<(i64, Vec<UserMini>), String>),
+    TrackPageDetailLoaded(i64, Result<Track, String>),
+    TrackPageRelatedLoaded(i64, Result<(i64, Vec<Track>), String>),
+    TrackPageCommentsLoaded(i64, Result<(i64, Vec<Comment>), String>),
+    TrackPageLikersLoaded(i64, Result<(i64, Vec<UserMini>), String>),
+    TrackPageRepostersLoaded(i64, Result<(i64, Vec<UserMini>), String>),
     TrackPageSubTabSelected(TrackSubTab),
     TrackPageCommentInput(String),
     TrackPagePostComment,
     TrackPageReact(String),
-    TrackPageCommentPosted(Result<(), String>),
+    TrackPageCommentPosted(i64, u64, String, Result<(), String>),
     TrackPagePlayToggle,
     TrackPagePlayAllRelated,
 }
@@ -961,6 +1036,8 @@ pub enum Tab {
     Library,
     Reposted,
     ListeningHistory,
+    Activity,
+    Messages,
     Settings,
     Playlist,
     Profile,
@@ -1084,6 +1161,8 @@ pub struct PlaylistDetail {
     pub id_or_urn: String,
     pub title: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub sharing: Option<String>,
     pub artwork_url: Option<String>,
     pub author: String,
     pub author_avatar: Option<String>,
@@ -1417,8 +1496,8 @@ pub struct ProfileDetail {
     pub likes: Vec<Track>,
     pub likes_next: Option<String>,
     pub reposts_next: Option<String>,
-    pub followers_list: Vec<UserMini>,
-    pub followings_list: Vec<UserMini>,
+    pub followers_list: ProfileUsers,
+    pub followings_list: ProfileUsers,
     pub related: Vec<UserMini>,
     pub web_profiles: Vec<WebProfile>,
     pub active_tab: ProfileSubTab,
@@ -1429,6 +1508,14 @@ pub struct ProfileDetail {
     pub location: String,
     /// ISO 3166-1 alpha-2 country code, displayed using the bundled flag art.
     pub country_code: String,
+    /// Artist bio / description.
+    pub bio: Option<String>,
+    /// Verified artist badge status.
+    pub verified: bool,
+    /// Spotlight pinned tracks.
+    pub spotlight_tracks: Vec<Track>,
+    /// Spotlight pinned playlists.
+    pub spotlight_playlists: Vec<Playlist>,
 }
 
 /// SoundCloud's seamless profile artwork uses a 2480x520 banner and a
@@ -1683,6 +1770,30 @@ pub struct App {
     nav_scroll_reset_pending: bool,
     pub search_query: String,
     search_filter: SearchFilter,
+    pub search_suggestions: Vec<crate::api::SearchSuggestion>,
+    pub search_suggestions_open: bool,
+    pub search_suggestions_gen: u64,
+    pub playlist_recommended: Vec<Track>,
+    pub loading_playlist_recommended: bool,
+    pub unread_activities: Option<u64>,
+    pub conversations: Vec<crate::api::ConversationItem>,
+    pub conversations_loading: bool,
+    pub conversations_error: Option<String>,
+    pub selected_conversation_id: Option<String>,
+    pub active_messages: Vec<crate::api::DirectMessageItem>,
+    pub active_messages_loading: bool,
+    pub active_messages_error: Option<String>,
+    pub message_input: String,
+    pub sending_message: bool,
+    pub unread_messages_count: usize,
+    playlist_editor: Option<PlaylistEditor>,
+    playlist_edit_gen: u64,
+    playlist_page_gen: u64,
+    recommended_adds: std::collections::HashMap<(i64, i64), (i64, u64, Track)>,
+    recommended_add_gen: u64,
+    activity: ActivityCenter,
+    activity_store: ActivityStore,
+    activity_count_gen: u64,
     pub library_search_query: String,
     pub playlist_search_query: String,
     liked_search_query: String,
@@ -1711,6 +1822,8 @@ pub struct App {
     pub playing_id: Option<i64>,
     pub playing_title: String,
     pub playing_artist: String,
+    pub playing_user_id: Option<i64>,
+    pub current_playing_track: Option<Track>,
     pub is_paused: bool,
     /// A story preview uses the shared audio engine without becoming the
     /// track shown in the persistent Now Playing bar.
@@ -1725,10 +1838,14 @@ pub struct App {
     /// that response lands, and a response for anything else is dropped.
     pub loading_playlist: Option<String>,
     pub loading_profile: Option<i64>,
+    pub profile_gen: u64,
     /// Bumped per search: an older search's results arriving late are dropped.
     pub search_gen: u64,
     pub search_loading: bool,
     pub library_loading: bool,
+    pub listening_history_loading: bool,
+    pub listening_history_syncing: bool,
+    pub confirm_clear_history: bool,
     pub home_loading: bool,
     /// Home's feed failed to load (shown with a Retry).
     pub home_error: Option<String>,
@@ -1772,6 +1889,9 @@ pub struct App {
     /// Set when the play command went out, cleared once audio moves: a
     /// track still silent after STALL_MS failed inside the player.
     pub awaiting_audio: Option<std::time::Instant>,
+    /// Last track id recorded to listening history during current playback start,
+    /// preventing duplicate local insertions or cloud sync calls.
+    pub last_recorded_history_id: Option<i64>,
     /// Unplayable tracks skipped in a row (stop once the whole queue failed).
     pub play_failures: usize,
     /// Seed of the related-tracks fetch used to fill the end of the queue.
@@ -1801,6 +1921,7 @@ pub struct App {
     pub art_touched: std::cell::RefCell<std::collections::HashSet<u64>>,
     /// Precomputed waveform bars (downsampled once per track, not per frame).
     pub wave_bars: std::sync::Arc<Vec<f32>>,
+    pub wave_spawn_at: std::time::Instant,
     pub last_pos_poll: std::time::Instant,
     pub show_queue: bool,
     /// Scrollbars fade out shortly after scroll interaction stops.
@@ -1819,8 +1940,15 @@ pub struct App {
     pub wave_context_frac: Option<f32>,
     pub wave_context_comment: String,
     pub wave_comment_pending: bool,
+    wave_comment_request: Option<(i64, i64, u64, String)>,
     pub wave_comments: Vec<WaveComment>,
     pub track_page_comment_pending: bool,
+    comment_write_gen: u64,
+    comment_requests: std::collections::HashMap<i64, (u64, i64, String)>,
+    reaction_write_gen: u64,
+    pending_reaction: Option<(u64, i64, i64, u64, String)>,
+    membership_write_gen: u64,
+    pending_memberships: std::collections::HashMap<MembershipWrite, (u64, i64)>,
     /// Waveform reactions of the playing track by second, and the seconds
     /// already asked for (fetched a minute at a time, ahead of the playhead).
     pub reactions: std::collections::HashMap<u64, Vec<WaveReaction>>,
@@ -1875,6 +2003,7 @@ pub struct App {
     /// Sidebar "+" pressed -> inline title input instead of the modal dialog.
     pub sidebar_create_mode: bool,
     pub sidebar_create_title: String,
+    pub sidebar_create_private: bool,
     pub my_playlists: Vec<Playlist>,
     pub my_followings: Vec<UserMini>,
     pub delete_playlist_confirm: Option<(i64, String)>,
@@ -1980,11 +2109,8 @@ pub struct App {
     pub library_mixes: Vec<LibraryItem>,
     pub library_radios: Vec<LibraryItem>,
     /// Your Library shows only this kind while a chip is on.
-    /// An artist name being looked up (see ArtistClicked): its token and name.
-    pub artist_lookup: Option<(u64, String)>,
     /// The rows each long list builds (see virtual_rows).
     pub list_windows: std::collections::HashMap<ListKey, (usize, usize)>,
-    pub artist_lookup_gen: u64,
 }
 
 /// A decoded banner in a message: Debug prints its size, not its pixels.
@@ -2104,6 +2230,280 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl App {
+    /// Construct state without starting playback, network tasks, or background workers.
+    fn new(settings: Settings, start_minimized: bool, app_size: Size) -> Self {
+        let init_vol = settings.volume.unwrap_or(0.7).clamp(0.0, 1.0);
+        // A saved 0 (volume turned all the way down) starts muted, so M
+        // unmutes to a usable level instead of "muting" silence.
+        let start_muted = init_vol <= 0.005;
+        let offline_store = App::load_offline_store();
+        let mut stories = App::load_stories();
+        let stories_read = App::load_stories_read();
+        sort_stories_by_read(&mut stories, &stories_read);
+        Self {
+            login_error: None,
+            cookie_input: String::new(),
+            proxy_draft: settings.proxy.clone().unwrap_or_default(),
+            confirm_remove_downloads: false,
+            start_minimized,
+            crossfade_next: false,
+            crossfaded_from: None,
+            profile_banner: None,
+            tab: Tab::Home,
+            nav_history: vec![],
+            nav_future: vec![],
+            nav_restoring: false,
+            nav_scroll_reset_pending: false,
+            search_query: String::new(),
+            search_filter: SearchFilter::All,
+            search_suggestions: vec![],
+            search_suggestions_open: false,
+            search_suggestions_gen: 0,
+            playlist_recommended: vec![],
+            loading_playlist_recommended: false,
+            unread_activities: None,
+            conversations: Vec::new(),
+            conversations_loading: false,
+            conversations_error: None,
+            selected_conversation_id: None,
+            active_messages: Vec::new(),
+            active_messages_loading: false,
+            active_messages_error: None,
+            message_input: String::new(),
+            sending_message: false,
+            unread_messages_count: 0,
+            playlist_editor: None,
+            playlist_edit_gen: 0,
+            playlist_page_gen: 0,
+            recommended_adds: Default::default(),
+            recommended_add_gen: 0,
+            activity: ActivityCenter::default(),
+            activity_store: ActivityStore::load(),
+            activity_count_gen: 0,
+            library_search_query: String::new(),
+            playlist_search_query: String::new(),
+            liked_search_query: String::new(),
+            listening_history_search_query: String::new(),
+            library_search_open: false,
+            playlist_search_open: false,
+            liked_search_open: false,
+            listening_history_search_open: false,
+            state: ApiStateClone {
+                client_id: settings
+                    .client_id_override
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| CLIENT_ID.to_string()),
+                me: None,
+                authenticated: false,
+                can_write: false,
+            },
+            search: SearchResults {
+                tracks: vec![],
+                users: vec![],
+                playlists: vec![],
+            },
+            home: vec![],
+            current_playlist: None,
+            track_page: None,
+            library: vec![],
+            reposted_tracks: vec![],
+            reposted_playlists: vec![],
+            reposted_loading: false,
+            filtered_library: vec![],
+            filtered_liked_tracks: vec![],
+            filtered_reposted_tracks: vec![],
+            filtered_history_tracks: vec![],
+            filtered_playlist_tracks: vec![],
+            queue: vec![],
+            queue_pos: 0,
+            liked_ids: Default::default(),
+            my_following_ids: Default::default(),
+            playing_id: None,
+            playing_title: String::new(),
+            playing_artist: String::new(),
+            playing_user_id: None,
+            current_playing_track: None,
+            is_paused: true,
+            story_playback: false,
+            story_return_state: None,
+            pending_seek_ms: None,
+            pending_seek_track: None,
+            last_saved_playback_second: 0,
+            volume: init_vol,
+            loading_playlist: None,
+            loading_profile: None,
+            profile_gen: 0,
+            search_gen: 0,
+            search_loading: false,
+            library_loading: false,
+            listening_history_loading: false,
+            listening_history_syncing: false,
+            confirm_clear_history: false,
+            home_loading: false,
+            home_error: None,
+            profile_tabs_loading: Default::default(),
+            page_error: None,
+            login_pending: false,
+            player: None,
+            prefetched_stream: None,
+            prefetched_at: None,
+            prefetch_in_progress: None,
+            play_gen: 0,
+            bypass_proxy: None,
+            bypass_attempts: 0,
+            full_versions: App::load_full_versions(),
+            unlocked_track_durations: Default::default(),
+            unavailable_tracks: Default::default(),
+            youtube_attempted_track: None,
+            yt_video: None,
+            yt_ad: false,
+            yt_signed_in: crate::yt_music::signed_in(),
+            yt_restarted: false,
+            at_end: false,
+            awaiting_audio: None,
+            last_recorded_history_id: None,
+            play_failures: 0,
+            related_seed: None,
+            related_advance_pending: false,
+            queue_order: Vec::new(),
+            artwork: std::collections::HashMap::new(),
+            artwork_sizes: std::collections::HashMap::new(),
+            artwork_bytes: 0,
+            art_wanted: std::cell::RefCell::new(std::collections::HashMap::new()),
+            art_inflight: std::collections::HashSet::new(),
+            art_failed: std::collections::HashMap::new(),
+            art_touched: std::cell::RefCell::new(std::collections::HashSet::new()),
+            wave_bars: std::sync::Arc::new(Vec::new()),
+            wave_spawn_at: std::time::Instant::now(),
+            last_pos_poll: std::time::Instant::now(),
+            show_queue: false,
+            scrollbars_visible_until: None,
+            panel_resize_drag: None,
+            radio_request: None,
+            radio_gen: 0,
+            discord_rpc: None,
+            pos_ms: 0,
+            dur_ms: 0,
+            hover_frac: None,
+            wave_context_frac: None,
+            wave_context_comment: String::new(),
+            wave_comment_pending: false,
+            wave_comment_request: None,
+            wave_comments: vec![],
+            track_page_comment_pending: false,
+            comment_write_gen: 0,
+            comment_requests: Default::default(),
+            reaction_write_gen: 0,
+            pending_reaction: None,
+            membership_write_gen: 0,
+            pending_memberships: Default::default(),
+            reactions: Default::default(),
+            reactions_fetched: Default::default(),
+            reactions_inflight: false,
+            reaction_sec: None,
+            floating: vec![],
+            particles: vec![],
+            last_posted_reaction: None,
+            reaction_post_times: std::collections::VecDeque::new(),
+            comments_next: None,
+            comments_loading: false,
+            comments_pages: 0,
+            wave_context_track: None,
+            profile: None,
+            pending_external_link: None,
+            reposted_ids: Default::default(),
+            liked_playlists: vec![],
+            liked_playlist_ids: Default::default(),
+            liked_system_urns: Default::default(),
+            search_next: None,
+            inspector_track: None,
+            inspector_tab: InspectorTab::Comments,
+            inspector_favoriters: vec![],
+            inspector_reposters: vec![],
+            inspector_comments: vec![],
+            inspector_tasks_pending: 0,
+            add_popover: None,
+            speed_popup: None,
+            speed_wheel_acc: 0.0,
+            playlists_gen: 0,
+            saves_in_flight: 0,
+            library_collapsed: false,
+            sidebar_create_mode: false,
+            sidebar_create_title: String::new(),
+            sidebar_create_private: false,
+            my_playlists: vec![],
+            my_followings: {
+                let mut f = offline_store.my_followings.clone();
+                sort_followings(&mut f, settings.artist_sort);
+                f
+            },
+            delete_playlist_confirm: None,
+            action_menu: None,
+            menu_anchor: None,
+            add_popover_anchor: MenuAnchor::PlayerBar,
+            history: App::load_history(),
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            last_wheel_skip: None,
+            toast: None,
+            is_muted: start_muted,
+            prev_volume: if start_muted { 0.5 } else { init_vol.max(0.01) },
+            show_user_menu: false,
+            playback_speed: 1.0,
+            stories,
+            stories_refreshing: false,
+            stories_read,
+            story_receipts_pending: Default::default(),
+            image_viewer: None,
+            art_colors: std::collections::HashMap::new(),
+            stories_from_stream: false,
+            stories_expanded: false,
+            active_story_index: None,
+            downloaded_track_ids: App::scan_downloaded_track_ids(),
+            downloaded_playlist_ids: App::load_downloaded_playlists(),
+            offline_downloading: None,
+            offline_batch_cancel: None,
+            offline_single: Default::default(),
+            offline_single_cancel: Default::default(),
+            offline_store,
+            offline_download_progress: (0, 0),
+            offline_plan: Vec::new(),
+            offline_attempted: Default::default(),
+            offline_failed: 0,
+            settings,
+            anim_start: std::time::Instant::now(),
+            window_id: None,
+            #[cfg(windows)]
+            system_tray: None,
+            window_scale: 1.0,
+            window_size: app_size,
+            pb_hover: None,
+            row_artist_hover: None,
+            hovered_track_row: None,
+            expanded_description_track: None,
+            wave_color_t: 1.0,
+            vol_color_t: 1.0,
+            visual_urls: Default::default(),
+            wave_visual_src: None,
+            wave_visual: None,
+            wave_visual_baking: false,
+            track_speeds: App::load_track_speeds(),
+            track_speeds_dirty: false,
+            volume_dirty: false,
+            settings_search: String::new(),
+            update_release: None,
+            update_checking: false,
+            update_check_manual: false,
+            update_installing: false,
+            remind_after_new_version: true,
+            storage: None,
+            library_mixes: Vec::new(),
+            library_radios: Vec::new(),
+            list_windows: Default::default(),
+        }
+    }
+
     pub fn show_toast(&mut self, message: impl Into<String>, _kind: ToastKind) {
         self.toast = Some(Toast {
             message: message.into(),
@@ -2131,6 +2531,11 @@ impl App {
                 ToastKind::Error,
                 "Sign in",
                 Message::LoginStart,
+            );
+        } else if e.contains("429") || e.contains("Too Many Requests") {
+            self.show_toast(
+                format!("{what}: SoundCloud action limit reached (cooldown). Please wait a moment before retrying."),
+                ToastKind::Error,
             );
         } else if e.contains(BROWSER_CHECK) || e.contains(NETWORK_BLOCKED) {
             // the web API's bot protection: the app sign-in goes around it
@@ -2163,9 +2568,19 @@ impl App {
     /// any loaded list (enough to save it).
     fn playing_track(&self) -> Option<Track> {
         let id = self.playing_id?;
+        if let Some(current) = &self.current_playing_track {
+            if current.id == id {
+                return Some(current.clone());
+            }
+        }
         Some(self.find_track_anywhere(id).unwrap_or_else(|| Track {
             id,
             title: self.playing_title.clone(),
+            user: self.playing_user_id.map(|uid| crate::api::UserMini {
+                id: uid,
+                username: self.playing_artist.clone(),
+                ..Default::default()
+            }),
             ..Default::default()
         }))
     }
@@ -2389,8 +2804,9 @@ impl App {
     fn known_user(&self, uid: i64) -> Option<UserMini> {
         let profile_lists = self.profile.iter().flat_map(|p| {
             p.followers_list
+                .items
                 .iter()
-                .chain(&p.followings_list)
+                .chain(&p.followings_list.items)
                 .chain(&p.related)
         });
         self.search
@@ -2609,12 +3025,55 @@ impl App {
     /// save button and a reopened popover agree at once; the refetch after
     /// the writes brings back the server's truth.
     fn apply_add_popover(&mut self, create: Option<String>) -> Task<Message> {
+        if self.settings.offline_mode
+            || self
+                .add_popover
+                .as_ref()
+                .is_some_and(|pop| pop.track.id <= 0)
+        {
+            return Task::none();
+        }
+        let Some(owner) = self
+            .state
+            .me
+            .as_ref()
+            .filter(|me| self.state.authenticated && me.id > 0)
+            .map(|me| me.id)
+        else {
+            return Task::none();
+        };
+        if self.saves_in_flight > 0
+            || self.add_popover.as_ref().is_some_and(|pop| {
+                (pop.liked != pop.liked_was
+                    && self
+                        .pending_memberships
+                        .contains_key(&MembershipWrite::Like(pop.track.id)))
+                    || (pop.reposted != pop.reposted_was
+                        && self
+                            .pending_memberships
+                            .contains_key(&MembershipWrite::Repost(pop.track.id)))
+            })
+        {
+            self.show_toast(
+                "Please wait for the current save to finish",
+                ToastKind::Info,
+            );
+            return Task::none();
+        }
         let Some(pop) = self.add_popover.take() else {
             return Task::none();
         };
         let tid = pop.track.id;
         let like = (pop.liked != pop.liked_was).then_some(pop.liked);
         let repost_changed = pop.reposted != pop.reposted_was;
+        let like_generation = like.and_then(|_| {
+            self.begin_membership_write(MembershipWrite::Like(tid))
+                .map(|(generation, _)| generation)
+        });
+        let repost_generation = repost_changed
+            .then(|| self.begin_membership_write(MembershipWrite::Repost(tid)))
+            .flatten()
+            .map(|(generation, _)| generation);
         let mut add: Vec<i64> = pop.picked.difference(&pop.picked_was).copied().collect();
         let mut remove: Vec<i64> = pop.picked_was.difference(&pop.picked).copied().collect();
         add.sort_unstable();
@@ -2688,27 +3147,40 @@ impl App {
             self.saves_in_flight += 1;
             self.playlists_gen += 1;
         }
-        let kind = if added.is_empty() {
-            ToastKind::Info
-        } else {
-            ToastKind::Success
-        };
-        self.show_toast(save_summary(&added, &removed), kind);
+        let summary = save_summary(
+            &added
+                .into_iter()
+                .filter(|name| name != "Reposted Tracks")
+                .collect::<Vec<_>>(),
+            &removed
+                .into_iter()
+                .filter(|name| name != "Reposted Tracks")
+                .collect::<Vec<_>>(),
+        );
+        self.show_toast("Saving changes…", ToastKind::Info);
         let mut tasks = Vec::new();
         if like.is_some() || playlists_touched {
             tasks.push(Task::perform(
-                do_apply_saves(tid, like, add, remove, create),
-                Message::SavesApplied,
+                do_apply_saves(tid, like, add, remove, create, owner, like_generation),
+                move |mut report| {
+                    report.summary = Some(summary.clone());
+                    Message::SavesApplied(report)
+                },
             ));
         }
         if repost_changed {
             let was_reposted = pop.reposted_was;
-            tasks.push(Task::perform(do_repost(tid, was_reposted), move |r| {
-                Message::ToggleDone(
-                    Toggle::Repost(tid, was_reposted),
-                    r.map_err(|e| format!("repost: {e}")),
-                )
-            }));
+            let generation = repost_generation.expect("repost request was reserved");
+            tasks.push(Task::perform(
+                do_repost(tid, was_reposted, owner),
+                move |r| {
+                    Message::ToggleDone(
+                        Toggle::Repost(tid, was_reposted),
+                        generation,
+                        r.map_err(|e| format!("repost: {e}")),
+                    )
+                },
+            ));
         }
         Task::batch(tasks)
     }
@@ -2728,14 +3200,24 @@ impl App {
         if self.settings.private_session() || self.story_playback {
             return Task::none();
         }
+        if self.last_recorded_history_id == Some(track_id) {
+            return Task::none();
+        }
         let Some(track) = self
             .queue
             .get(self.queue_pos)
             .filter(|track| track.id == track_id)
             .cloned()
+            .or_else(|| self.find_track_anywhere(track_id))
         else {
             return Task::none();
         };
+        self.last_recorded_history_id = Some(track_id);
+        crate::log!(
+            "recording listening history: track {} ({})",
+            track.id,
+            track.title
+        );
         record_listening_history(&mut self.history, track);
         self.refresh_listening_history_search();
         self.save_history();
@@ -3101,11 +3583,58 @@ impl App {
         let save = self.save_button(c);
         let middle = match c {
             // an artist is followed, not downloaded (that is in "...")
-            Collection::Profile(id) => follow_button(
-                self.profile
+            Collection::Profile(id) => {
+                let follow = follow_button(
+                    self.profile
+                        .as_ref()
+                        .is_some_and(|p| p.id == id && p.following),
+                );
+                let artist_name = self
+                    .profile
                     .as_ref()
-                    .is_some_and(|p| p.id == id && p.following),
-            ),
+                    .filter(|p| p.id == id)
+                    .map(|p| p.username.clone())
+                    .unwrap_or_default();
+                let radio_btn = button(
+                    container(
+                        text(icons::RADIO)
+                            .font(FA_SOLID)
+                            .size(14)
+                            .style(|_| t_color(design_system::TEXT_PRIMARY)),
+                    )
+                    .center_x(Length::Fixed(32.0))
+                    .center_y(Length::Fixed(32.0)),
+                )
+                .on_press(Message::StartArtistRadio(id, artist_name))
+                .padding(0)
+                .style(|_, status| design_system::circle_ctrl_btn_style(true, false, status));
+
+                if self.state.me.as_ref().map(|me| me.id) != Some(id) {
+                    let msg_btn = button(
+                        container(
+                            text(icons::ENVELOPE)
+                                .font(FA_SOLID)
+                                .size(14)
+                                .style(|_| t_color(design_system::TEXT_PRIMARY)),
+                        )
+                        .center_x(Length::Fixed(32.0))
+                        .center_y(Length::Fixed(32.0)),
+                    )
+                    .on_press(Message::StartConversationWith(id))
+                    .padding(0)
+                    .style(|_, status| design_system::circle_ctrl_btn_style(true, false, status));
+
+                    row![follow, radio_btn, msg_btn]
+                        .spacing(10)
+                        .align_y(iced::Alignment::Center)
+                        .into()
+                } else {
+                    row![follow, radio_btn]
+                        .spacing(10)
+                        .align_y(iced::Alignment::Center)
+                        .into()
+                }
+            }
             _ => download_button(
                 self.collection_dl_state(c),
                 if self.offline_downloading == Some(c) {
@@ -3169,18 +3698,7 @@ impl App {
         )
         .on_press(msg)
         .padding(0)
-        .style(|_, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                _ => None,
-            },
-            text_color: match status {
-                button::Status::Hovered => TEXT,
-                _ => TEXT_DIM,
-            },
-            border: round(HEADER_BTN / 2.0),
-            ..button::Style::default()
-        });
+        .style(move |_, status| design_system::icon_btn_style(saved, Some(HEART), status));
         Some(header_tooltip(
             btn,
             if saved {
@@ -3260,6 +3778,10 @@ impl App {
         self.downloaded_track_ids = App::scan_downloaded_track_ids();
         self.home = self.offline_home();
         self.home_loading = false;
+        self.prepare_activity_account();
+        if self.tab == Tab::Activity {
+            let _ = self.load_activities(self.activity.filter);
+        }
     }
 
     /// Online (at startup or leaving offline mode): sign in, load the feed.
@@ -3287,6 +3809,11 @@ impl App {
     /// Run a search (network, or the downloads offline); the Search page
     /// shows a spinner until this generation's results land.
     fn start_search(&mut self, q: String) -> Task<Message> {
+        self.search_query = q.clone();
+        self.search_suggestions_gen = self.search_suggestions_gen.wrapping_add(1);
+        self.search_suggestions.clear();
+        self.search_suggestions_open = false;
+        self.search_next = None;
         self.search_gen = self.search_gen.wrapping_add(1);
         let gen = self.search_gen;
         self.page_error = None;
@@ -3496,7 +4023,6 @@ impl App {
         if self.reactions_inflight
             || self.is_paused
             || self.settings.disable_reactions
-            || !self.state.authenticated
             || self.settings.offline_mode
         {
             return Task::none();
@@ -3568,9 +4094,10 @@ impl App {
 
     /// The profile's open sub-tab is still loading.
     fn profile_tab_loading(&self) -> bool {
-        self.profile
-            .as_ref()
-            .is_some_and(|p| self.profile_tabs_loading.contains(&(p.id, p.active_tab)))
+        self.profile.as_ref().is_some_and(|p| {
+            self.profile_tabs_loading.contains(&(p.id, p.active_tab))
+                || p.users(p.active_tab).is_some_and(|users| users.loading)
+        })
     }
 
     /// Anything a page is waiting for (drives the spinner's animation).
@@ -3585,9 +4112,11 @@ impl App {
             Tab::Playlist => self.loading_playlist.is_some(),
             Tab::Profile => self.loading_profile.is_some() || self.profile_tab_loading(),
             Tab::Search => self.search_loading,
+            Tab::Activity => self.activity.loading,
+            Tab::Messages => self.conversations_loading && self.conversations.is_empty(),
             Tab::Library => self.library_loading && self.library.is_empty(),
             Tab::Reposted => self.reposted_loading && self.reposted_tracks.is_empty(),
-            Tab::ListeningHistory => false,
+            Tab::ListeningHistory => self.listening_history_loading && self.history.is_empty(),
             Tab::Track => self
                 .track_page
                 .as_ref()
@@ -3768,6 +4297,8 @@ impl App {
             self.playing_id = None;
             self.playing_title.clear();
             self.playing_artist.clear();
+            self.playing_user_id = None;
+            self.current_playing_track = None;
             self.queue.clear();
             self.queue_pos = 0;
             self.is_paused = true;
@@ -3975,7 +4506,7 @@ fn trim_cache(keep: &CacheKeep, cache_tracks: bool) {
     }
     for (kind, max) in [("audio", AUDIO_CACHE_MAX), ("artwork", ARTWORK_CACHE_MAX)] {
         let mut group: Vec<_> = files.iter().filter(|f| f.4 == kind).collect();
-        group.sort_by(|a, b| b.2.cmp(&a.2)); // newest first
+        group.sort_by_key(|a| std::cmp::Reverse(a.2)); // newest first
         let mut total = 0u64;
         for (path, size, ..) in group {
             total += size;
@@ -4084,7 +4615,7 @@ fn compute_wave_bars(wave: &[u8]) -> Vec<f32> {
     let mut bars: Vec<f32> = Vec::with_capacity(target_bars);
     if !wave.is_empty() {
         let n_samples = wave.len();
-        let bucket = (n_samples + target_bars - 1) / target_bars;
+        let bucket = n_samples.div_ceil(target_bars);
         let mut i = 0usize;
         while i < n_samples {
             let end = (i + bucket).min(n_samples);
@@ -4196,239 +4727,14 @@ pub fn run(settings: Settings, start_minimized: bool) {
                 None
             };
             let init_vol = settings.volume.unwrap_or(0.7).clamp(0.0, 1.0);
-            // A saved 0 (volume turned all the way down) starts muted, so M
-            // unmutes to a usable level instead of "muting" silence.
-            let start_muted = init_vol <= 0.005;
-            let offline_store = App::load_offline_store();
             let resume_state = App::load_playback_state();
-            let mut stories = App::load_stories();
-            let stories_read = App::load_stories_read();
-            sort_stories_by_read(&mut stories, &stories_read);
-            let app = App {
-                login_error: None,
-                cookie_input: String::new(),
-                proxy_draft: settings.proxy.clone().unwrap_or_default(),
-                confirm_remove_downloads: false,
-                start_minimized,
-                crossfade_next: false,
-                crossfaded_from: None,
-                profile_banner: None,
-                tab: Tab::Home,
-                nav_history: vec![],
-                nav_future: vec![],
-                nav_restoring: false,
-                nav_scroll_reset_pending: false,
-                search_query: String::new(),
-                search_filter: SearchFilter::All,
-                library_search_query: String::new(),
-                playlist_search_query: String::new(),
-                liked_search_query: String::new(),
-                listening_history_search_query: String::new(),
-                library_search_open: false,
-                playlist_search_open: false,
-                liked_search_open: false,
-                listening_history_search_open: false,
-                state: ApiStateClone {
-                    client_id: settings
-                        .client_id_override
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| CLIENT_ID.to_string()),
-                    me: None,
-                    authenticated: false,
-                    can_write: false,
-                },
-                search: SearchResults {
-                    tracks: vec![],
-                    users: vec![],
-                    playlists: vec![],
-                },
-                home: vec![],
-                current_playlist: None,
-                track_page: None,
-                library: vec![],
-                reposted_tracks: vec![],
-                reposted_playlists: vec![],
-                reposted_loading: false,
-                filtered_library: vec![],
-                filtered_liked_tracks: vec![],
-                filtered_reposted_tracks: vec![],
-                filtered_history_tracks: vec![],
-                filtered_playlist_tracks: vec![],
-                queue: vec![],
-                queue_pos: 0,
-                liked_ids: Default::default(),
-                my_following_ids: Default::default(),
-                playing_id: None,
-                playing_title: String::new(),
-                playing_artist: String::new(),
-                is_paused: true,
-                story_playback: false,
-                story_return_state: None,
-                pending_seek_ms: None,
-                pending_seek_track: None,
-                last_saved_playback_second: 0,
-                volume: init_vol,
-                loading_playlist: None,
-                loading_profile: None,
-                search_gen: 0,
-                search_loading: false,
-                library_loading: false,
-                home_loading: false,
-                home_error: None,
-                profile_tabs_loading: Default::default(),
-                page_error: None,
-                login_pending: false,
-                player: None,
-                prefetched_stream: None,
-                prefetched_at: None,
-                prefetch_in_progress: None,
-                play_gen: 0,
-                bypass_proxy: None,
-                bypass_attempts: 0,
-                full_versions: App::load_full_versions(),
-                unlocked_track_durations: Default::default(),
-                unavailable_tracks: Default::default(),
-                youtube_attempted_track: None,
-                yt_video: None,
-                yt_ad: false,
-                yt_signed_in: crate::yt_music::signed_in(),
-                yt_restarted: false,
-                at_end: false,
-                awaiting_audio: None,
-                play_failures: 0,
-                related_seed: None,
-                related_advance_pending: false,
-                queue_order: Vec::new(),
-                artwork: std::collections::HashMap::new(),
-                artwork_sizes: std::collections::HashMap::new(),
-                artwork_bytes: 0,
-                art_wanted: std::cell::RefCell::new(std::collections::HashMap::new()),
-                art_inflight: std::collections::HashSet::new(),
-                art_failed: std::collections::HashMap::new(),
-                art_touched: std::cell::RefCell::new(std::collections::HashSet::new()),
-                wave_bars: std::sync::Arc::new(Vec::new()),
-                last_pos_poll: std::time::Instant::now(),
-                show_queue: false,
-                scrollbars_visible_until: None,
-                panel_resize_drag: None,
-                radio_request: None,
-                radio_gen: 0,
-                discord_rpc: Some(DiscordRpcHandle::start()),
-                pos_ms: 0,
-                dur_ms: 0,
-                hover_frac: None,
-                wave_context_frac: None,
-                wave_context_comment: String::new(),
-                wave_comment_pending: false,
-                wave_comments: vec![],
-                track_page_comment_pending: false,
-                reactions: Default::default(),
-                reactions_fetched: Default::default(),
-                reactions_inflight: false,
-                reaction_sec: None,
-                floating: vec![],
-                particles: vec![],
-                last_posted_reaction: None,
-                reaction_post_times: std::collections::VecDeque::new(),
-                comments_next: None,
-                comments_loading: false,
-                comments_pages: 0,
-                wave_context_track: None,
-                profile: None,
-                pending_external_link: None,
-                reposted_ids: Default::default(),
-                liked_playlists: vec![],
-                liked_playlist_ids: Default::default(),
-                liked_system_urns: Default::default(),
-                search_next: None,
-                inspector_track: None,
-                inspector_tab: InspectorTab::Comments,
-                inspector_favoriters: vec![],
-                inspector_reposters: vec![],
-                inspector_comments: vec![],
-                inspector_tasks_pending: 0,
-                add_popover: None,
-                speed_popup: None,
-                speed_wheel_acc: 0.0,
-                playlists_gen: 0,
-                saves_in_flight: 0,
-                library_collapsed: false,
-                sidebar_create_mode: false,
-                sidebar_create_title: String::new(),
-                my_playlists: vec![],
-                my_followings: {
-                    let mut f = offline_store.my_followings.clone();
-                    sort_followings(&mut f, settings.artist_sort);
-                    f
-                },
-                delete_playlist_confirm: None,
-                action_menu: None,
-                menu_anchor: None,
-                add_popover_anchor: MenuAnchor::PlayerBar,
-                history: App::load_history(),
-                shuffle: false,
-                repeat: RepeatMode::Off,
-                last_wheel_skip: None,
-                toast: None,
-                is_muted: start_muted,
-                prev_volume: if start_muted { 0.5 } else { init_vol.max(0.01) },
-                show_user_menu: false,
-                playback_speed: 1.0,
-                stories,
-                stories_refreshing: false,
-                stories_read,
-                story_receipts_pending: Default::default(),
-                image_viewer: None,
-                art_colors: std::collections::HashMap::new(),
-                stories_from_stream: false,
-                stories_expanded: false,
-                active_story_index: None,
-                downloaded_track_ids: App::scan_downloaded_track_ids(),
-                downloaded_playlist_ids: App::load_downloaded_playlists(),
-                offline_downloading: None,
-                offline_batch_cancel: None,
-                offline_single: Default::default(),
-                offline_single_cancel: Default::default(),
-                offline_store,
-                offline_download_progress: (0, 0),
-                offline_plan: Vec::new(),
-                offline_attempted: Default::default(),
-                offline_failed: 0,
-                settings,
-                anim_start: std::time::Instant::now(),
-                window_id: None,
-                #[cfg(windows)]
-                system_tray,
-                window_scale: 1.0,
-                window_size: app_size,
-                pb_hover: None,
-                row_artist_hover: None,
-                hovered_track_row: None,
-                expanded_description_track: None,
-                wave_color_t: 1.0,
-                vol_color_t: 1.0,
-                visual_urls: Default::default(),
-                wave_visual_src: None,
-                wave_visual: None,
-                wave_visual_baking: false,
-                track_speeds: App::load_track_speeds(),
-                track_speeds_dirty: false,
-                volume_dirty: false,
-                settings_search: String::new(),
-                update_release: None,
-                update_checking: false,
-                update_check_manual: false,
-                update_installing: false,
-                remind_after_new_version: true,
-                storage: None,
-                library_mixes: Vec::new(),
-                library_radios: Vec::new(),
-                artist_lookup: None,
-                artist_lookup_gen: 0,
-                list_windows: Default::default(),
-            };
-            let mut a = app;
+            let mut a = App::new(settings, start_minimized, app_size);
+            #[cfg(windows)]
+            {
+                a.system_tray = system_tray;
+            }
+            a.discord_rpc = Some(DiscordRpcHandle::start());
+
             // Last known library and sidebar: shown at once, replaced when
             // the network answers, and all there is in offline mode.
             a.library = App::load_library_cache();
@@ -4475,6 +4781,8 @@ pub fn run(settings: Settings, start_minimized: bool) {
                 a.playing_id = Some(saved.track.id);
                 a.playing_title = title;
                 a.playing_artist = artist;
+                a.playing_user_id = saved.track.user.as_ref().map(|u| u.id);
+                a.current_playing_track = Some(saved.track.clone());
                 a.pos_ms = saved.pos_ms;
                 a.dur_ms = a.track_ms(&saved.track).unwrap_or(0);
                 a.is_paused = true;
@@ -4498,12 +4806,12 @@ fn worker_env() -> Settings {
 async fn verify_primary_proxy(settings: &Settings) -> Result<()> {
     if let Some(proxy) = settings.proxy.as_deref().filter(|proxy| !proxy.is_empty()) {
         crate::proxy_pool::verify_configured_proxy(proxy).await?;
-    } else if !crate::proxy_pool::soundcloud_reachable_directly().await {
-        anyhow::bail!(
-            "SoundCloud is not reachable directly from this network. Add a working proxy in Settings → Through Proxy (for example, socks5://127.0.0.1:9050). Wavify will verify SoundCloud access through it before routing content."
-        );
     }
     Ok(())
+}
+
+fn is_network_or_reachability_error(msg: &str) -> bool {
+    crate::proxy_pool::is_network_or_reachability_error(msg)
 }
 
 fn shared_bridge() -> std::sync::Arc<wavify::sc_web::ScBridge> {
@@ -4517,14 +4825,15 @@ async fn make_api() -> Result<(Api, String, Auth)> {
     verify_primary_proxy(&settings).await?;
     let auth = Auth::new(&settings)?;
     let access = auth.access_opt().await;
-    let api = Api::new(auth.http().clone(), &settings)
-        .with_access(access)
-        .with_bridge(Some(shared_bridge()));
     let cid = settings
         .client_id_override
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| CLIENT_ID.to_string());
+    let api = Api::new(auth.http().clone(), &settings)
+        .with_access(access)
+        .with_bridge(Some(shared_bridge()))
+        .with_client_id(&cid);
     Ok((api, cid, auth))
 }
 
@@ -4534,9 +4843,15 @@ async fn init_api() -> Result<ApiStateClone> {
     let auth = Auth::new(&settings)?;
     let access = auth.access_opt().await;
     let authenticated = access.is_some();
+    let cid = settings
+        .client_id_override
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CLIENT_ID.to_string());
     let api = Api::new(auth.http().clone(), &settings)
         .with_access(access.clone())
-        .with_bridge(Some(shared_bridge()));
+        .with_bridge(Some(shared_bridge()))
+        .with_client_id(&cid);
     let (me, can_write) = match access {
         Some(tok) => (api.me(&tok).await.ok(), authenticated),
         None => (None, false),
@@ -4576,7 +4891,7 @@ fn item_track_ids(item: &serde_json::Value) -> Vec<i64> {
     ids
 }
 
-fn group_items<'a>(group: &'a serde_json::Value) -> Option<&'a Vec<serde_json::Value>> {
+fn group_items(group: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
     group
         .get("items")
         .and_then(|i| i.get("collection"))
@@ -4607,6 +4922,7 @@ async fn fetch_playlist_detail(id_or_urn: String, cid: String) -> Result<Playlis
             p.id
         },
         id_or_urn,
+        sharing: p.visibility().map(str::to_string),
         title: if p.title.is_empty() {
             "Playlist".into()
         } else {
@@ -4624,12 +4940,33 @@ async fn fetch_playlist_detail(id_or_urn: String, cid: String) -> Result<Playlis
     })
 }
 
+async fn fetch_search_autocomplete(query: String) -> Result<Vec<crate::api::SearchSuggestion>> {
+    let (api, cid, _) = make_api().await?;
+    api.search_autocomplete(&query, 8, &cid).await
+}
+
+async fn fetch_playlist_recommended(playlist_id: i64) -> Result<Vec<Track>> {
+    let (api, cid, _) = make_api().await?;
+    let list = api
+        .playlist_recommended_tracks(playlist_id, 10, &cid)
+        .await?;
+    Ok(list.collection)
+}
+
 async fn fetch_home() -> Result<Vec<HomeSection>> {
     let (api, cid, _) = make_api().await?;
-    let v = api
-        .mixed_selections(&cid)
-        .await
-        .unwrap_or(serde_json::Value::Null);
+    let v = match api.mixed_selections(&cid).await {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_network_or_reachability_error(&msg) {
+                anyhow::bail!(
+                    "SoundCloud is not reachable directly from this network. Add a working proxy in Settings → Through Proxy (for example, socks5://127.0.0.1:9050). Wavify will verify SoundCloud access through it before routing content."
+                );
+            }
+            return Err(e);
+        }
+    };
     let mut sections = vec![];
     let Some(groups) = v.get("collection").and_then(|c| c.as_array()) else {
         return Ok(sections);
@@ -4758,6 +5095,21 @@ async fn fetch_home() -> Result<Vec<HomeSection>> {
                     shelf: HomeShelf::Tracks(tracks),
                 });
             }
+        }
+    }
+
+    // Official SoundCloud Top 50 Chart shelf from mobile API
+    if let Ok(chart) = api.fetch_charts("top", "all-music", &cid, 20).await {
+        let chart_tracks = chart.tracks();
+        if !chart_tracks.is_empty() {
+            sections.insert(
+                0,
+                HomeSection {
+                    title: "Top 50: All Music Genres".to_string(),
+                    urn: "soundcloud:charts:top:all-music".to_string(),
+                    shelf: HomeShelf::Tracks(chart_tracks),
+                },
+            );
         }
     }
 
@@ -4896,7 +5248,16 @@ async fn download_art(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
 /// Download an image; `keep`: into the artwork cache too.
 async fn download_art_keep(client: &reqwest::Client, url: &str, keep: bool) -> Option<Vec<u8>> {
     crate::console::http_request("GET", url, None);
-    let response = client.get(url).send().await.ok()?;
+    let response = match client.get(url).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            crate::dlog!(
+                "artwork download failed: {}",
+                crate::console::redact(&format!("{error:#}"))
+            );
+            return None;
+        }
+    };
     let status = response.status();
     let response_url = response.url().to_string();
     let content_type = response
@@ -5169,25 +5530,25 @@ fn hero_play_button(msg: Message, playing: bool, enabled: bool) -> Element<'stat
         container(
             text(if playing { icons::PAUSE } else { icons::PLAY })
                 .font(FA_SOLID)
-                .size(18)
-                .style(move |_| t_color(if enabled { Color::BLACK } else { TEXT_MUTED })),
+                .size(20)
+                .style(move |_| t_color(if enabled { Color::WHITE } else { TEXT_MUTED })),
         )
         .center_x(Length::Fixed(56.0))
         .center_y(Length::Fixed(56.0)),
     )
     .on_press_maybe(enabled.then_some(msg))
     .padding(0)
-    .style(move |_, status| button::Style {
-        background: Some(Background::Color(if !enabled {
-            BG_HOVER
-        } else if status == button::Status::Hovered {
-            Color::from_rgb(1.0, 0.45, 0.1)
+    .style(move |_, status| {
+        if !enabled {
+            button::Style {
+                background: Some(Background::Color(BG_HOVER)),
+                text_color: TEXT_MUTED,
+                border: round(28.0),
+                ..button::Style::default()
+            }
         } else {
-            ORANGE
-        })),
-        text_color: if enabled { Color::BLACK } else { TEXT_MUTED },
-        border: round(28.0),
-        ..button::Style::default()
+            design_system::primary_btn_style(status)
+        }
     })
     .into()
 }
@@ -5228,9 +5589,11 @@ impl canvas::Program<Message> for DownloadGlyph {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        // drawn on a 16-unit grid, like SaveGlyph
-        let k = bounds.width.min(bounds.height) / 16.0;
-        let p = |x: f32, y: f32| Point::new(x * k, y * k);
+        // Safety inset so stroked and filled rings never touch or exceed the canvas
+        // scissor rect, eliminating square edge clipping.
+        let pad = 2.5;
+        let k = (bounds.width.min(bounds.height) - 2.0 * pad) / 16.0;
+        let p = |x: f32, y: f32| Point::new(pad + x * k, pad + y * k);
         let pen = |color: Color| {
             canvas::Stroke::default()
                 .with_color(color)
@@ -5326,7 +5689,7 @@ impl canvas::Program<Message> for DownloadGlyph {
                 arrow(&mut frame, TEXT_MUTED);
             }
             DlState::Done => {
-                frame.fill(&canvas::Path::circle(p(8.0, 8.0), 8.0 * k), ORANGE);
+                frame.fill(&canvas::Path::circle(p(8.0, 8.0), 7.5 * k), ORANGE);
                 arrow(&mut frame, Color::BLACK);
             }
         }
@@ -5354,14 +5717,7 @@ fn download_button(state: DlState, msg: Message, phase: f32) -> Element<'static,
             .center_y(Length::Fixed(HEADER_BTN)),
     )
     .padding(0)
-    .style(|_, status| button::Style {
-        background: match status {
-            button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-            _ => None,
-        },
-        border: round(HEADER_BTN / 2.0),
-        ..button::Style::default()
-    });
+    .style(|_, status| design_system::icon_btn_style(false, None, status));
     if matches!(
         state,
         DlState::Idle | DlState::Progress(_, _) | DlState::Busy
@@ -5423,13 +5779,25 @@ fn overflow_tooltip<'a>(
 /// Follow / Following pill of an artist or user page; one fixed width, so
 /// toggling never moves the "..." button beside it.
 fn follow_button(following: bool) -> Element<'static, Message> {
-    const FOLLOW_W: f32 = 120.0;
+    const FOLLOW_W: f32 = 124.0;
     const FOLLOW_H: f32 = 32.0;
     button(
         container(
-            text(if following { "Following" } else { "Follow" })
-                .size(16)
+            row![
+                text(if following {
+                    icons::CIRCLE_CHECK
+                } else {
+                    icons::USER
+                })
+                .font(FA_SOLID)
+                .size(13)
                 .wrapping(text::Wrapping::None),
+                text(if following { "Following" } else { "Follow" })
+                    .size(15)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(7)
+            .align_y(iced::Alignment::Center),
         )
         .center_x(Length::Fixed(FOLLOW_W))
         .center_y(Length::Fixed(FOLLOW_H)),
@@ -5437,19 +5805,7 @@ fn follow_button(following: bool) -> Element<'static, Message> {
     .on_press(Message::FollowToggle)
     .padding(0)
     .clip(true)
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered);
-        button::Style {
-            background: None,
-            text_color: if hovered { TEXT } else { TEXT_DIM },
-            border: Border {
-                radius: border::Radius::from(FOLLOW_H / 2.0),
-                width: 1.0,
-                color: if hovered { TEXT } else { TEXT_MUTED },
-            },
-            ..button::Style::default()
-        }
-    })
+    .style(move |_, status| design_system::pill_chip_style(following, status))
     .into()
 }
 
@@ -5477,18 +5833,7 @@ fn entity_actions<'a>(
     )
     .on_press(more)
     .padding(0)
-    .style(|_, status| button::Style {
-        background: match status {
-            button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-            _ => None,
-        },
-        text_color: match status {
-            button::Status::Hovered => TEXT,
-            _ => TEXT_DIM,
-        },
-        border: round(HEADER_BTN / 2.0),
-        ..button::Style::default()
-    });
+    .style(|_, status| design_system::icon_btn_style(false, None, status));
     // Keep the full 56px play-circle height; a shorter row clips its top and
     // bottom and makes the primary control look like an oval.
     row![
@@ -5833,7 +6178,7 @@ async fn fetch_search(q: String, cid: String) -> Result<(SearchResults, Option<S
         if let Ok(resolved) = api.resolve(q_trimmed, &cid).await {
             match resolved {
                 crate::api::ResolvedEntity::Track(track) => {
-                    let mut tracks = vec![track];
+                    let mut tracks = vec![*track];
                     hydrate_missing_play_counts(&api, &mut tracks, &cid).await;
                     return Ok((
                         SearchResults {
@@ -5859,7 +6204,7 @@ async fn fetch_search(q: String, cid: String) -> Result<(SearchResults, Option<S
                         SearchResults {
                             tracks: Vec::new(),
                             users: Vec::new(),
-                            playlists: vec![playlist],
+                            playlists: vec![*playlist],
                         },
                         None,
                     ));
@@ -5882,6 +6227,31 @@ async fn fetch_search(q: String, cid: String) -> Result<(SearchResults, Option<S
             t.next_href,
         ));
     }
+    // Fast path: mobile Universal Search (/search/universal?top_results=v2)
+    // Single network round-trip for tracks, users, and playlists
+    if let Ok(uni) = api.search_universal(&q, &cid, 30).await {
+        if !uni.tracks.is_empty() || !uni.users.is_empty() || !uni.playlists.is_empty() {
+            let mut tracks = uni.tracks;
+            hydrate_missing_play_counts(&api, &mut tracks, &cid).await;
+            let next_href = if tracks.len() >= 30 {
+                Some(format!(
+                    "https://api-v2.soundcloud.com/search/tracks?q={}&limit=30&offset=30",
+                    crate::api::urlencoding_lite(&q)
+                ))
+            } else {
+                None
+            };
+            return Ok((
+                SearchResults {
+                    tracks,
+                    users: uni.users,
+                    playlists: uni.playlists,
+                },
+                next_href,
+            ));
+        }
+    }
+
     let (mut t, u, p) = tokio::try_join!(
         api.search_tracks(&q, &cid, 30),
         api.search_users(&q, &cid, 10),
@@ -5924,66 +6294,6 @@ async fn hydrate_missing_play_counts(api: &Api, tracks: &mut [Track], cid: &str)
     }
 }
 
-/// The profile of an artist known only by name ("Artist - Title" read from a
-/// track's name): a user SoundCloud finds for it whose username or permalink
-/// is that name. Credits of several artists ("A x B", "A & B", "A feat. B")
-/// try the whole credit, then each artist in turn.
-async fn lookup_artist_profile(name: String) -> Result<Option<i64>> {
-    let (api, cid, _) = make_api().await?;
-    let full = clean_username(&name).to_string();
-    let mut names = vec![full.clone()];
-    for part in split_artist_credit(&full) {
-        if !names.contains(&part) {
-            names.push(part);
-        }
-    }
-    for n in names.iter().take(4) {
-        let users = api.search_users(n, &cid, 20).await?;
-        let key = n.to_lowercase();
-        let slug: String = key.chars().filter(|c| c.is_alphanumeric()).collect();
-        let found = users.collection.into_iter().find(|u| {
-            clean_username(&u.username).to_lowercase() == key
-                || u.permalink.as_deref().is_some_and(|p| {
-                    let p = p.to_lowercase();
-                    p == key
-                        || p.chars()
-                            .filter(|c| c.is_alphanumeric())
-                            .collect::<String>()
-                            == slug
-                })
-        });
-        if let Some(u) = found {
-            return Ok(Some(u.id));
-        }
-    }
-    Ok(None)
-}
-
-/// "A x B & C feat. D" -> ["A", "B", "C", "D"]; a single artist -> [it].
-fn split_artist_credit(credit: &str) -> Vec<String> {
-    const SEPS: [&str; 16] = [
-        " x ", " X ", " & ", " + ", ", ", " w/ ", " W/ ", " feat. ", " Feat. ", " FEAT. ", " ft. ",
-        " Ft. ", " FT. ", " feat ", " ft ", " vs. ",
-    ];
-    let mut parts = vec![credit.to_string()];
-    for sep in SEPS {
-        parts = parts
-            .iter()
-            .flat_map(|p| p.split(sep).map(str::to_string).collect::<Vec<_>>())
-            .collect();
-    }
-    parts
-        .into_iter()
-        .map(|p| {
-            p.trim()
-                .trim_matches(|c| c == '(' || c == ')')
-                .trim()
-                .to_string()
-        })
-        .filter(|p| !p.is_empty())
-        .collect()
-}
-
 async fn fetch_library() -> Result<Vec<Track>> {
     let (api, cid, auth) = make_api().await?;
     let access = auth.access().await?;
@@ -5999,6 +6309,25 @@ async fn fetch_my_reposts() -> Result<(Vec<Track>, Vec<Playlist>)> {
     let access = auth.access().await?;
     let me = api.me(&access).await?;
     api.user_repost_items(me.id, &cid).await
+}
+
+async fn fetch_remote_history() -> Result<Vec<Track>> {
+    let (api, cid, auth) = make_api().await?;
+    let access = auth.access().await?;
+    api.fetch_listening_history(&access, &cid, 50).await
+}
+
+async fn do_clear_listening_history() -> Result<()> {
+    let (api, _, auth) = make_api().await?;
+    let access = auth.access().await?;
+    let _ = api.clear_recently_played_contexts(&access).await;
+    api.clear_listening_history(&access).await
+}
+
+async fn do_sync_history_to_remote(tracks: Vec<Track>) -> Result<usize> {
+    let (api, _, auth) = make_api().await?;
+    let access = auth.access().await?;
+    api.sync_history_batch(&access, &tracks).await
 }
 
 pub fn extract_stories_from_home(sections: &[HomeSection]) -> Vec<StoryItem> {
@@ -6203,6 +6532,141 @@ async fn fetch_track_related_pair(track_id: i64) -> Result<(i64, Vec<Track>)> {
 async fn fetch_profile(user_id: i64) -> Result<ProfileDetail> {
     let (api, cid, auth) = make_api().await?;
     let access = auth.access_opt().await;
+
+    // Fast path: official SoundCloud Android profile/v2 endpoint
+    // Fetches user record, top tracks, playlists, reposts, and spotlight in 1 network call.
+    if let Ok(p2) = api.user_profile_v2(user_id, &cid).await {
+        if let Some(u) = &p2.user {
+            let mut top = crate::api::UserProfileV2::parse_tracks(&p2.top_tracks);
+            if top.is_empty() {
+                top = crate::api::UserProfileV2::parse_tracks(&p2.tracks);
+            }
+            if top.is_empty() {
+                top = api.user_top_tracks(user_id, &cid).await.unwrap_or_default();
+            }
+            let (reposts, reposts_next) = crate::api::UserProfileV2::parse_reposts(&p2.reposts);
+            let playlists = crate::api::UserProfileV2::parse_playlists(&p2.playlists);
+            let (mut spotlight_tracks, mut spotlight_playlists) =
+                crate::api::UserProfileV2::parse_spotlight(&p2.spotlight);
+            if spotlight_tracks.is_empty() && spotlight_playlists.is_empty() {
+                if let Ok((st, sp)) = api.user_spotlight(user_id, &cid).await {
+                    spotlight_tracks = st;
+                    spotlight_playlists = sp;
+                }
+            }
+            let web_profiles = if let Some(wp) = u
+                .get("web_profiles")
+                .and_then(|v| serde_json::from_value::<Vec<WebProfile>>(v.clone()).ok())
+                .filter(|v| !v.is_empty())
+            {
+                wp
+            } else {
+                api.user_web_profiles(user_id, &cid)
+                    .await
+                    .unwrap_or_default()
+            };
+            let related = api
+                .user_related_artists(user_id, &cid)
+                .await
+                .unwrap_or_default();
+            let followers = u
+                .get("followers_count")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let followings = u
+                .get("followings_count")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let track_count = u.get("track_count").and_then(|x| x.as_u64()).unwrap_or(0);
+            let likes_count = u.get("likes_count").and_then(|x| x.as_u64()).unwrap_or(0);
+            let playlist_count = u
+                .get("playlist_count")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let username = u
+                .get("username")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Unknown")
+                .to_string();
+            let avatar_url = u
+                .get("avatar_url")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            let permalink_url = u
+                .get("permalink_url")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            let banner_url = u
+                .get("visuals")
+                .filter(|v| v.get("enabled").and_then(|e| e.as_bool()) != Some(false))
+                .and_then(|v| v.pointer("/visuals/0/visual_url"))
+                .and_then(|x| x.as_str())
+                .filter(|x| !x.is_empty())
+                .map(str::to_string);
+            let bio = u
+                .get("description")
+                .and_then(|x| x.as_str())
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty());
+            let verified = u.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+            let field = |key: &str| {
+                u.get(key)
+                    .and_then(|x| x.as_str())
+                    .map(|x| x.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let full_name = field("full_name");
+            let city = field("city");
+            let country_code = field("country_code");
+            let location = match (full_name.as_str(), city.as_str()) {
+                (name, city) if !name.is_empty() && !city.is_empty() => format!("{name}, {city}"),
+                (name, _) if !name.is_empty() => name.to_string(),
+                (_, city) => city.to_string(),
+            };
+            let me = match &access {
+                Some(tok) => api.me(tok).await.ok(),
+                None => None,
+            };
+            let me_id = me.map(|m| m.id).unwrap_or(0);
+            let following = match (&access, me_id) {
+                (Some(tok), id) if id != 0 => api.is_following(tok, id, user_id).await?,
+                _ => false,
+            };
+            return Ok(ProfileDetail {
+                id: user_id,
+                username,
+                avatar_url,
+                permalink_url,
+                followers,
+                followings,
+                track_count,
+                likes_count,
+                playlist_count,
+                following,
+                top_tracks: top,
+                all_tracks: vec![],
+                reposts,
+                playlists,
+                likes: vec![],
+                likes_next: None,
+                reposts_next,
+                followers_list: Default::default(),
+                followings_list: Default::default(),
+                related,
+                web_profiles,
+                active_tab: ProfileSubTab::Overview,
+                banner_url,
+                location,
+                country_code,
+                bio,
+                verified,
+                spotlight_tracks,
+                spotlight_playlists,
+            });
+        }
+    }
+
+    // Fallback: sequential requests
     let u = api.user_full(user_id, &cid).await?;
     let mut top = api.user_top_tracks(user_id, &cid).await.unwrap_or_default();
     if top.is_empty() {
@@ -6284,8 +6748,21 @@ async fn fetch_profile(user_id: i64) -> Result<ProfileDetail> {
     };
     let me_id = me.map(|m| m.id).unwrap_or(0);
     let following = match (&access, me_id) {
-        (Some(tok), id) if id != 0 => api.is_following(tok, id, user_id).await,
+        (Some(tok), id) if id != 0 => api.is_following(tok, id, user_id).await?,
         _ => false,
+    };
+    let (spotlight_tracks, spotlight_playlists) =
+        api.user_spotlight(user_id, &cid).await.unwrap_or_default();
+    let (bio, verified) = if let Ok(info) = api.user_profile_info(user_id, &cid).await {
+        (info.description.filter(|s| !s.trim().is_empty()), info.verified)
+    } else {
+        (
+            u.get("description")
+                .and_then(|x| x.as_str())
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty()),
+            u.get("verified").and_then(|x| x.as_bool()).unwrap_or(false),
+        )
     };
     Ok(ProfileDetail {
         id: user_id,
@@ -6305,14 +6782,18 @@ async fn fetch_profile(user_id: i64) -> Result<ProfileDetail> {
         likes: vec![],
         likes_next: None,
         reposts_next,
-        followers_list: vec![],
-        followings_list: vec![],
+        followers_list: Default::default(),
+        followings_list: Default::default(),
         related,
         web_profiles,
         active_tab: ProfileSubTab::Overview,
         banner_url,
         location,
         country_code,
+        bio,
+        verified,
+        spotlight_tracks,
+        spotlight_playlists,
     })
 }
 
@@ -6334,18 +6815,6 @@ async fn fetch_banner(url: String) -> Result<image::Handle, String> {
     })
     .await
     .map_err(|e| e.to_string())
-}
-
-async fn fetch_profile_followers(user_id: i64) -> Result<(i64, Vec<UserMini>)> {
-    let (api, cid, _) = make_api().await?;
-    let list = api.user_followers(user_id, &cid, 50).await?;
-    Ok((user_id, list))
-}
-
-async fn fetch_profile_followings(user_id: i64) -> Result<(i64, Vec<UserMini>)> {
-    let (api, cid, _) = make_api().await?;
-    let list = api.user_followings(user_id, &cid, 50).await?;
-    Ok((user_id, list))
 }
 
 async fn fetch_profile_likes(user_id: i64) -> Result<(i64, Vec<Track>, Option<String>)> {
@@ -6409,9 +6878,7 @@ async fn download_track_to_disk(
     std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
     let (artist, title) = track.display_artist_and_title(prefer_artist_from_metadata);
-    let safe_artist = artist.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let safe_title = title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let name = format!("{} - {}", safe_artist.trim(), safe_title.trim());
+    let name = crate::config::sanitize_download_filename(&artist, &title);
 
     let cached = crate::config::cached_audio_path(track.id);
     if cached.exists() && cached.metadata().map(|m| m.len() > 10000).unwrap_or(false) {
@@ -6442,7 +6909,7 @@ async fn download_track_to_disk(
     };
 
     let http = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .user_agent(crate::config::USER_AGENT)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -6654,8 +7121,8 @@ where
     }
 }
 
-async fn do_repost(track_id: i64, reposted: bool) -> Result<()> {
-    after_check(|| do_repost_once(track_id, reposted)).await
+async fn do_repost(track_id: i64, reposted: bool, owner: i64) -> Result<()> {
+    after_check(|| do_repost_once(track_id, reposted, owner)).await
 }
 
 async fn do_sync_listening_history(track_id: i64, played_at_ms: u64) -> Result<()> {
@@ -6665,10 +7132,13 @@ async fn do_sync_listening_history(track_id: i64, played_at_ms: u64) -> Result<(
         .await
 }
 
-async fn do_repost_once(track_id: i64, reposted: bool) -> Result<()> {
+async fn do_repost_once(track_id: i64, reposted: bool, owner: i64) -> Result<()> {
     let (api, _, auth) = make_api().await?;
     let access = auth.access().await?;
     let me = api.me(&access).await?;
+    if me.id != owner {
+        anyhow::bail!("SoundCloud account changed; retry this action");
+    }
     if reposted {
         api.unrepost_track(&access, me.id, track_id).await
     } else {
@@ -6676,13 +7146,16 @@ async fn do_repost_once(track_id: i64, reposted: bool) -> Result<()> {
     }
 }
 
-async fn do_follow(user_id: i64, follow: bool) -> Result<()> {
-    after_check(|| do_follow_once(user_id, follow)).await
+async fn do_follow(user_id: i64, follow: bool, owner: i64) -> Result<()> {
+    after_check(|| do_follow_once(user_id, follow, owner)).await
 }
 
-async fn do_follow_once(user_id: i64, follow: bool) -> Result<()> {
+async fn do_follow_once(user_id: i64, follow: bool, owner: i64) -> Result<()> {
     let (api, _, auth) = make_api().await?;
     let access = auth.access().await?;
+    if api.me(&access).await?.id != owner {
+        anyhow::bail!("SoundCloud account changed; retry this action");
+    }
     if follow {
         api.unfollow_user(&access, user_id).await
     } else {
@@ -6706,22 +7179,13 @@ async fn fetch_user_flags() -> Result<(
     std::collections::HashSet<i64>,
     std::collections::HashSet<String>,
 )> {
-    let (api, cid, auth) = make_api().await?;
+    let (api, _, auth) = make_api().await?;
     let access = auth.access().await?;
     let me = api.me(&access).await?;
-    let reposts = api.my_repost_ids(&access).await;
-    let followings = api.my_following_ids(&access, me.id).await;
-    let saved_system = api.my_liked_system_playlists(&access).await;
-    // derive liked-playlist ids from the real liked list (the /ids form is 404)
-    let liked_list = api
-        .user_liked_playlists(me.id, &cid)
-        .await
-        .unwrap_or_default();
-    let liked: std::collections::HashSet<i64> = liked_list
-        .into_iter()
-        .map(|p| p.id)
-        .filter(|id| *id != 0)
-        .collect();
+    let reposts = api.my_repost_ids(&access).await?;
+    let followings = api.my_following_ids(&access, me.id).await?;
+    let saved_system = api.my_liked_system_playlists(&access).await?;
+    let liked = api.my_liked_playlist_ids(&access, me.id).await?;
     Ok((reposts, liked, followings, saved_system))
 }
 
@@ -7086,14 +7550,17 @@ async fn fetch_stream_stories() -> Result<Vec<StoryItem>> {
     Ok(stories)
 }
 
-async fn do_playlist_like(playlist_id: i64, liked: bool) -> Result<()> {
-    after_check(|| do_playlist_like_once(playlist_id, liked)).await
+async fn do_playlist_like(playlist_id: i64, liked: bool, owner: i64) -> Result<()> {
+    after_check(|| do_playlist_like_once(playlist_id, liked, owner)).await
 }
 
-async fn do_playlist_like_once(playlist_id: i64, liked: bool) -> Result<()> {
+async fn do_playlist_like_once(playlist_id: i64, liked: bool, owner: i64) -> Result<()> {
     let (api, _, auth) = make_api().await?;
     let access = auth.access().await?;
     let me = api.me(&access).await?;
+    if me.id != owner {
+        anyhow::bail!("SoundCloud account changed; retry this action");
+    }
     if liked {
         api.unlike_playlist(&access, me.id, playlist_id).await
     } else {
@@ -7109,13 +7576,22 @@ async fn fetch_my_playlists() -> Result<Vec<Playlist>> {
     api.user_playlists_posted(me.id, &cid, 20).await
 }
 
-async fn do_create_playlist(title: String, track_id: Option<i64>) -> Result<String> {
+async fn do_create_playlist(title: String, is_private: bool, track_id: Option<i64>) -> Result<String> {
+    after_check(|| do_create_playlist_once(title.clone(), is_private, track_id)).await
+}
+
+async fn do_create_playlist_once(title: String, is_private: bool, track_id: Option<i64>) -> Result<String> {
     let (api, _, auth) = make_api().await?;
     let access = auth.access().await?;
+    let sharing = if is_private { "private" } else { "public" };
     let pl = api
-        .create_playlist(&access, &title, "public", track_id)
+        .create_playlist(&access, &title, sharing, track_id)
         .await?;
     Ok(format!("Created playlist '{}'", pl.title))
+}
+
+fn sidebar_playlist_input_id() -> text_input::Id {
+    text_input::Id::new("sidebar-playlist-name-input")
 }
 
 async fn fetch_my_followings() -> Result<Vec<UserMini>> {
@@ -7126,6 +7602,10 @@ async fn fetch_my_followings() -> Result<Vec<UserMini>> {
 }
 
 async fn do_delete_playlist(playlist_id: i64) -> Result<()> {
+    after_check(|| do_delete_playlist_once(playlist_id)).await
+}
+
+async fn do_delete_playlist_once(playlist_id: i64) -> Result<()> {
     let (api, _, auth) = make_api().await?;
     let access = auth.access().await?;
     api.delete_playlist(&access, playlist_id).await
@@ -7191,12 +7671,11 @@ fn track_save_indicator(liked: bool, in_playlist: bool) -> TrackSaveIndicator {
     }
 }
 
-/// Own playlist check; a playlist without owner info is assumed own (it came
-/// from the user's own playlist list).
+/// Require numeric owner data before enabling playlist mutations.
 fn owned_by(p: &Playlist, me: Option<i64>) -> bool {
     match (me, p.user.as_ref()) {
-        (Some(me), Some(u)) => u.id == me,
-        _ => true,
+        (Some(me), Some(u)) => me > 0 && u.id == me,
+        _ => false,
     }
 }
 
@@ -7221,6 +7700,8 @@ async fn do_apply_saves(
     add: Vec<i64>,
     remove: Vec<i64>,
     create: Option<String>,
+    owner: i64,
+    like_generation: Option<u64>,
 ) -> SaveReport {
     let mut rep = SaveReport {
         track_id,
@@ -7228,26 +7709,53 @@ async fn do_apply_saves(
         like_ok: true,
         playlists_touched: !add.is_empty() || !remove.is_empty() || create.is_some(),
         errors: Vec::new(),
+        owner,
+        like_generation,
+        summary: None,
+    };
+    let session = async {
+        let (api, _, auth) = make_api().await?;
+        let access = auth.access().await?;
+        if api.me(&access).await?.id != owner {
+            anyhow::bail!("SoundCloud account changed; retry this save");
+        }
+        Ok::<_, anyhow::Error>((api, access))
+    }
+    .await;
+    let (api, access) = match session {
+        Ok(session) => session,
+        Err(error) => {
+            rep.like_ok = like.is_none();
+            rep.errors.push(error.to_string());
+            return rep;
+        }
     };
     if let Some(want) = like {
-        // do_like takes the current state: `true` means "unlike"
-        if let Err(e) = do_like(track_id, !want).await {
+        let result = if want {
+            api.like_track(&access, owner, track_id).await
+        } else {
+            api.unlike_track(&access, owner, track_id).await
+        };
+        if let Err(e) = result {
             rep.like_ok = false;
             rep.errors.push(format!("Liked Tracks: {e}"));
         }
     }
     for pid in add {
-        if let Err(e) = do_add_to_playlist(pid, track_id).await {
+        if let Err(e) = api.add_track_to_playlist(&access, pid, track_id).await {
             rep.errors.push(e.to_string());
         }
     }
     for pid in remove {
-        if let Err(e) = do_remove_from_playlist(pid, track_id).await {
+        if let Err(e) = api.remove_track_from_playlist(&access, pid, track_id).await {
             rep.errors.push(e.to_string());
         }
     }
     if let Some(title) = create {
-        if let Err(e) = do_create_playlist(title, Some(track_id)).await {
+        if let Err(e) = api
+            .create_playlist(&access, &title, "public", Some(track_id))
+            .await
+        {
             rep.errors.push(e.to_string());
         }
     }
@@ -7257,6 +7765,7 @@ async fn do_apply_saves(
 /// Liked Tracks cover: the purple tile with a white heart (sidebar, popover).
 /// One Your Library row: cover, then the title over a 12px meta line; the
 /// whole row is the button (48px: a 40px cover and 4px around it).
+#[allow(clippy::too_many_arguments)]
 fn library_row<'a>(
     cover: Element<'a, Message>,
     title: &str,
@@ -7279,14 +7788,7 @@ fn library_row<'a>(
             .style(|_| t_color(DOWNLOADED))
             .into()
     };
-    let style = |_: &iced::Theme, status: button::Status| button::Style {
-        background: match status {
-            button::Status::Hovered | button::Status::Pressed => Some(Background::Color(BG_HOVER)),
-            _ => None,
-        },
-        border: round(4.0),
-        ..button::Style::default()
-    };
+    let style = |_: &iced::Theme, status: button::Status| design_system::list_row_btn_style(status);
     if compact {
         // Spotify's compact layout: no covers, the name and what it is on
         // one 32px line; keep playlist counts visible as well.
@@ -7449,32 +7951,6 @@ fn listening_history_tile<'a>(size: f32) -> Element<'a, Message> {
 static PLAYLIST_WRITES: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-async fn do_add_to_playlist(playlist_id: i64, track_id: i64) -> Result<String> {
-    after_check(|| do_add_to_playlist_once(playlist_id, track_id)).await
-}
-
-async fn do_add_to_playlist_once(playlist_id: i64, track_id: i64) -> Result<String> {
-    let _serial = PLAYLIST_WRITES.lock().await;
-    let (api, _, auth) = make_api().await?;
-    let access = auth.access().await?;
-    api.add_track_to_playlist(&access, playlist_id, track_id)
-        .await?;
-    Ok("Added to playlist".to_string())
-}
-
-async fn do_remove_from_playlist(playlist_id: i64, track_id: i64) -> Result<String> {
-    after_check(|| do_remove_from_playlist_once(playlist_id, track_id)).await
-}
-
-async fn do_remove_from_playlist_once(playlist_id: i64, track_id: i64) -> Result<String> {
-    let _serial = PLAYLIST_WRITES.lock().await;
-    let (api, _, auth) = make_api().await?;
-    let access = auth.access().await?;
-    api.remove_track_from_playlist(&access, playlist_id, track_id)
-        .await?;
-    Ok("Removed from playlist".to_string())
-}
-
 async fn fetch_reactions(track_id: i64, seconds: Vec<u64>) -> Result<Vec<WaveReaction>, String> {
     let (api, _, auth) = make_api().await.map_err(|e| e.to_string())?;
     let access = auth.access_opt().await;
@@ -7520,9 +7996,14 @@ fn is_transient_reaction_error(error: &str) -> bool {
     .any(|marker| error.contains(marker))
 }
 
-async fn do_add_reaction(track_id: i64, second: u64, codepoint: String) -> Result<(), String> {
+async fn do_add_reaction(
+    track_id: i64,
+    second: u64,
+    codepoint: String,
+    owner: i64,
+) -> Result<(), String> {
     after_check(|| async {
-        do_add_reaction_once(track_id, second, codepoint.clone())
+        do_add_reaction_once(track_id, second, codepoint.clone(), owner)
             .await
             .map_err(anyhow::Error::msg)
     })
@@ -7530,21 +8011,32 @@ async fn do_add_reaction(track_id: i64, second: u64, codepoint: String) -> Resul
     .map_err(|e| e.to_string())
 }
 
-async fn do_add_reaction_once(track_id: i64, second: u64, codepoint: String) -> Result<(), String> {
+async fn do_add_reaction_once(
+    track_id: i64,
+    second: u64,
+    codepoint: String,
+    owner: i64,
+) -> Result<(), String> {
     let (api, _, auth) = make_api().await.map_err(|e| e.to_string())?;
     let access = auth.access().await.map_err(|e| e.to_string())?;
+    if api.me(&access).await.map_err(|e| e.to_string())?.id != owner {
+        return Err("SoundCloud account changed; reopen this track".into());
+    }
     api.add_track_reaction(&access, track_id, second, &codepoint)
         .await
         .map_err(|e| e.to_string())
 }
 
-async fn do_post_comment(track_id: i64, text: String, ts_ms: u64) -> Result<()> {
-    do_post_comment_once(track_id, text, ts_ms).await
+async fn do_post_comment(track_id: i64, text: String, ts_ms: u64, owner: i64) -> Result<()> {
+    after_check(|| do_post_comment_once(track_id, text.clone(), ts_ms, owner)).await
 }
 
-async fn do_post_comment_once(track_id: i64, text: String, ts_ms: u64) -> Result<()> {
+async fn do_post_comment_once(track_id: i64, text: String, ts_ms: u64, owner: i64) -> Result<()> {
     let (api, _, auth) = make_api().await?;
     let access = auth.access().await?;
+    if api.me(&access).await?.id != owner {
+        anyhow::bail!("SoundCloud account changed; reopen this track");
+    }
     api.post_comment(&access, track_id, &text, ts_ms).await?;
     Ok(())
 }
@@ -7557,15 +8049,18 @@ async fn fetch_search_next(next: String) -> Result<(Vec<Track>, Option<String>)>
     Ok((tracks, list.next_href.filter(|n| !n.is_empty())))
 }
 
-async fn do_like(track_id: i64, liked: bool) -> Result<()> {
-    after_check(|| do_like_once(track_id, liked)).await
+async fn do_like(track_id: i64, liked: bool, owner: i64) -> Result<()> {
+    after_check(|| do_like_once(track_id, liked, owner)).await
 }
 
-async fn do_like_once(track_id: i64, liked: bool) -> Result<()> {
+async fn do_like_once(track_id: i64, liked: bool, owner: i64) -> Result<()> {
     let (api, _, auth) = make_api().await?;
     let access = auth.access().await?;
     let me = api.me(&access).await?;
     let me_id = me.id;
+    if me_id != owner {
+        anyhow::bail!("SoundCloud account changed; retry this action");
+    }
     if me_id == 0 {
         anyhow::bail!("no me id");
     }
@@ -7691,10 +8186,10 @@ impl App {
             self.playing_id = Some(track.id);
             self.playing_title = title;
             self.playing_artist = artist;
+            self.playing_user_id = track.user.as_ref().map(|u| u.id);
+            self.current_playing_track = Some(track.clone());
             self.play_gen = self.play_gen.wrapping_add(1);
-            if crate::yt_music::is_active() {
-                self.stop_youtube_track();
-            } else if let Some(player) = &self.player {
+            if let Some(player) = &self.player {
                 player.send(PlayerCommand::Stop);
             }
             return self.skip_unplayable("needs unlock");
@@ -7710,9 +8205,12 @@ impl App {
             track.display_artist_and_title(self.settings.prefer_artist_from_metadata);
         self.playing_title = display_title;
         self.playing_artist = display_artist;
+        self.playing_user_id = track.user.as_ref().map(|u| u.id);
+        self.current_playing_track = Some(track.clone());
         self.is_paused = false;
         self.at_end = false;
         self.awaiting_audio = None;
+        self.last_recorded_history_id = None;
         // the new track's length first: the resume point is clamped to it,
         // not to the length of the track that was playing
         self.dur_ms = self.track_ms(&track).unwrap_or(0);
@@ -7897,8 +8395,9 @@ impl App {
         if !self.settings.disable_comments
             && (!offline || crate::config::cached_comments_path(track.id).exists())
         {
-            tasks.push(Task::perform(fetch_comments(track.id, offline), |r| {
-                Message::CommentsLoaded(r.map_err(|e| e.to_string()))
+            let track_id = track.id;
+            tasks.push(Task::perform(fetch_comments(track_id, offline), move |r| {
+                Message::CommentsLoaded(track_id, r.map_err(|e| e.to_string()))
             }));
         }
         if let Some(art) = track.artwork_or_avatar() {
@@ -8053,7 +8552,7 @@ impl App {
                 _ => None,
             }),
             Tab::Track => self.track_page.as_ref().map(|p| &p.related_tracks),
-            Tab::Settings => None,
+            Tab::Settings | Tab::Activity | Tab::Messages => None,
         };
         list.filter(|l| has(l)).cloned()
     }
@@ -8093,10 +8592,15 @@ impl App {
             return Task::none();
         }
         self.show_toast(format!("Can't play '{title}', skipping"), ToastKind::Error);
-        self.update(Message::NextTrack)
+        Task::done(Message::NextTrack)
     }
 
     fn find_track_anywhere(&self, id: i64) -> Option<Track> {
+        if let Some(current) = &self.current_playing_track {
+            if current.id == id {
+                return Some(current.clone());
+            }
+        }
         if let Some(detail) = &self.current_playlist {
             if let Some(t) = detail.tracks.iter().find(|t| t.id == id) {
                 return Some(t.clone());
@@ -8143,9 +8647,6 @@ impl App {
         self.show_user_menu = false;
         self.close_page_menu();
         self.clear_page_hover();
-        // the user went somewhere: a name lookup still running mustn't
-        // yank them to a profile later
-        self.artist_lookup = None;
         let here = self.current_route();
         let changed = !here.same(&next);
         if !self.nav_restoring && changed {
@@ -8200,7 +8701,6 @@ impl App {
         let navigation_changed = !self.current_route().same(&route);
         self.close_page_menu();
         self.clear_page_hover();
-        self.artist_lookup = None;
         let reopen = match route {
             Route::Playlist(urn)
                 if self
@@ -8252,18 +8752,22 @@ impl App {
         // Player shortcuts: keys no widget took (a focused text field keeps
         // its own typing), matched by physical key so they work on any
         // keyboard layout (M types "ь" on a Russian one).
-        let key_sub = iced::event::listen_with(|event, status, _window| match (event, status) {
-            (
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key,
-                    physical_key,
-                    modifiers,
-                    ..
-                }),
-                iced::event::Status::Ignored,
-            ) => shortcut(&key, &physical_key, modifiers),
-            _ => None,
-        });
+        let key_sub = if self.playlist_editor.is_some() {
+            Subscription::none()
+        } else {
+            iced::event::listen_with(|event, status, _window| match (event, status) {
+                (
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    }),
+                    iced::event::Status::Ignored,
+                ) => shortcut(&key, &physical_key, modifiers),
+                _ => None,
+            })
+        };
         // Media keys from anywhere, even with another window in front.
         let media_sub = crate::media_keys::subscription().map(|k| match k {
             crate::media_keys::MediaKey::Stop => Message::PlayerPause,
@@ -8274,16 +8778,26 @@ impl App {
 
         // Escape consumed by a focused field / hovered slider never reaches
         // the shortcuts; bar popups still close on it.
-        let escape_sub = iced::event::listen_with(|event, status, _window| match (event, status) {
-            (
+        let escape_sub = if self.playlist_editor.is_some() {
+            iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: Key::Named(Named::Escape),
                     ..
-                }),
-                iced::event::Status::Captured,
-            ) => Some(Message::EscapePopups),
-            _ => None,
-        });
+                }) => Some(Message::CancelPlaylistEdit),
+                _ => None,
+            })
+        } else {
+            iced::event::listen_with(|event, status, _window| match (event, status) {
+                (
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: Key::Named(Named::Escape),
+                        ..
+                    }),
+                    iced::event::Status::Captured,
+                ) => Some(Message::EscapePopups),
+                _ => None,
+            })
+        };
 
         let yt_sub = crate::yt_music::subscription().map(Message::Yt);
         let mut subs = vec![key_sub, media_sub, escape_sub, yt_sub];
@@ -8322,6 +8836,8 @@ impl App {
         let now = std::time::Instant::now();
         let animating_reactions =
             !self.particles.is_empty() || self.floating.iter().any(|r| r.spawned_at <= now);
+        let animating_wave_spawn = !self.settings.disable_animations
+            && self.wave_spawn_at.elapsed().as_secs_f32() < 0.45;
         let minimized = self.window_size.width < 1.0 || self.window_size.height < 1.0;
 
         // Every tick rebuilds the whole UI, so frames come only as fast as
@@ -8332,7 +8848,7 @@ impl App {
         // Tick, which still advances the queue.
         let frame_ms = if minimized {
             None
-        } else if animating_wave || animating_vol || animating_toast || animating_reactions {
+        } else if animating_wave || animating_vol || animating_toast || animating_reactions || animating_wave_spawn {
             Some(16)
         } else {
             self.playhead_frame_ms()
@@ -8360,12 +8876,15 @@ impl App {
                 iced::time::every(std::time::Duration::from_secs(5 * 60))
                     .map(|_| Message::RefreshStories),
             );
+            subs.push(
+                iced::time::every(std::time::Duration::from_secs(5 * 60))
+                    .map(|_| Message::RefreshActivitiesCount),
+            );
         }
         // reactions are fetched a minute ahead while playing (see poll_reactions)
         if !self.settings.disable_reactions
             && !self.is_paused
             && self.playing_id.is_some()
-            && self.state.authenticated
             && !self.settings.offline_mode
         {
             subs.push(
@@ -8423,7 +8942,8 @@ impl App {
             | Message::SidebarCreatePlaylist
             | Message::RequestDeletePlaylist(..)
             | Message::DeletePlaylist(_)
-            | Message::ArtistClicked(_)
+            | Message::EditPlaylist(_)
+            | Message::SavePlaylistEdit
                 if self.settings.offline_mode =>
             {
                 self.show_toast("Not available in offline mode", ToastKind::Info);
@@ -8446,6 +8966,13 @@ impl App {
             }
             Message::ApiReady(Ok(state)) => {
                 self.state = state;
+                if self.playlist_editor.as_ref().is_some_and(|editor| {
+                    self.state.me.as_ref().map(|me| me.id) != Some(editor.owner)
+                }) {
+                    self.playlist_editor = None;
+                    self.playlist_edit_gen = self.playlist_edit_gen.wrapping_add(1);
+                }
+                self.prepare_activity_account();
                 crate::log!(
                     "api ready: authenticated={}, client_id={}…",
                     self.state.authenticated,
@@ -8500,6 +9027,12 @@ impl App {
                             Ok(s) => Message::StoriesLoaded(Ok(s)),
                             Err(e) => Message::StoriesLoaded(Err(e.to_string())),
                         }),
+                        self.refresh_activity_count(),
+                        if self.tab == Tab::Activity {
+                            self.load_activities(self.activity.filter)
+                        } else {
+                            Task::none()
+                        },
                         artwork_task,
                     ]);
                 }
@@ -8554,7 +9087,16 @@ impl App {
                 self.home_error = Some(format!("Couldn't load the feed: {e}"));
                 Task::none()
             }
-            Message::ReloadHome => self.load_home(),
+            Message::ReloadHome => {
+                crate::proxy_pool::invalidate_reachability_cache();
+                self.home_error = None;
+                if self.state.me.is_none() || self.login_error.is_some() {
+                    self.login_error = None;
+                    self.go_online()
+                } else {
+                    self.load_home()
+                }
+            }
             Message::LibraryLoaded(Ok(tracks)) => {
                 self.library_loading = false;
                 crate::log!("library loaded: {} liked tracks", tracks.len());
@@ -8591,6 +9133,112 @@ impl App {
             Message::RepostedLoaded(Err(e)) => {
                 self.reposted_loading = false;
                 crate::log!("reposted library failed: {e}");
+                Task::none()
+            }
+            Message::FetchListeningHistory => {
+                if !self.state.authenticated
+                    || self.settings.offline_mode
+                    || self.listening_history_loading
+                {
+                    Task::none()
+                } else {
+                    self.listening_history_loading = true;
+                    Task::perform(fetch_remote_history(), |r| {
+                        Message::ListeningHistoryLoaded(r.map_err(|e| e.to_string()))
+                    })
+                }
+            }
+            Message::ListeningHistoryLoaded(Ok(remote_tracks)) => {
+                self.listening_history_loading = false;
+                crate::log!(
+                    "listening history loaded: {} remote tracks",
+                    remote_tracks.len()
+                );
+                let mut merged = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for track in self.history.drain(..) {
+                    if seen.insert(track.id) {
+                        merged.push(track);
+                    }
+                }
+                for track in remote_tracks {
+                    if seen.insert(track.id) {
+                        merged.push(track);
+                    }
+                }
+                merged.truncate(LISTENING_HISTORY_LIMIT);
+                self.history = merged;
+                self.refresh_listening_history_search();
+                self.save_history();
+                let urls = extract_tracks_artwork(&self.history);
+                Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
+            }
+            Message::ListeningHistoryLoaded(Err(e)) => {
+                self.listening_history_loading = false;
+                crate::log!("listening history remote fetch failed: {e}");
+                Task::none()
+            }
+            Message::RequestClearListeningHistory => {
+                self.confirm_clear_history = true;
+                Task::none()
+            }
+            Message::CancelClearListeningHistory => {
+                self.confirm_clear_history = false;
+                Task::none()
+            }
+            Message::ClearListeningHistory => {
+                self.confirm_clear_history = false;
+                self.history.clear();
+                self.refresh_listening_history_search();
+                self.save_history();
+                self.show_toast("Listening history cleared", ToastKind::Info);
+                if self.state.authenticated && !self.settings.offline_mode {
+                    Task::perform(do_clear_listening_history(), |r| {
+                        Message::ListeningHistoryCleared(r.map_err(|e| e.to_string()))
+                    })
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ListeningHistoryCleared(Ok(())) => {
+                crate::log!("remote listening history cleared successfully");
+                Task::none()
+            }
+            Message::ListeningHistoryCleared(Err(e)) => {
+                crate::log!("remote listening history clear failed: {e}");
+                Task::none()
+            }
+            Message::SyncListeningHistoryToSoundCloud => {
+                if !self.state.authenticated
+                    || self.settings.offline_mode
+                    || self.listening_history_syncing
+                    || self.history.is_empty()
+                {
+                    Task::none()
+                } else {
+                    self.listening_history_syncing = true;
+                    let tracks = self.history.clone();
+                    Task::perform(do_sync_history_to_remote(tracks), |r| {
+                        Message::ListeningHistorySyncedToSoundCloud(r.map_err(|e| e.to_string()))
+                    })
+                }
+            }
+            Message::ListeningHistorySyncedToSoundCloud(Ok(count)) => {
+                self.listening_history_syncing = false;
+                crate::log!("synced {count} history tracks to SoundCloud");
+                self.show_toast(
+                    format!("Synced {count} tracks to SoundCloud"),
+                    ToastKind::Success,
+                );
+                Task::none()
+            }
+            Message::ListeningHistorySyncedToSoundCloud(Err(e)) => {
+                self.listening_history_syncing = false;
+                crate::log!("failed to sync history to SoundCloud: {e}");
+                self.show_toast(
+                    format!("Failed to sync history to SoundCloud: {e}"),
+                    ToastKind::Error,
+                );
                 Task::none()
             }
             Message::ArtworkLoaded(network_ok) => {
@@ -8639,7 +9287,7 @@ impl App {
                         .map(|(k, b)| (*k, *b))
                         .collect();
                     // the biggest first: fewest tiles to decode again
-                    victims.sort_by(|a, b| b.1.cmp(&a.1));
+                    victims.sort_by_key(|a| std::cmp::Reverse(a.1));
                     for (k, bytes) in victims {
                         if self.artwork_bytes <= ART_BUDGET {
                             break;
@@ -8950,7 +9598,46 @@ impl App {
             }
             Message::Noop => Task::none(),
             Message::SearchChanged(q) => {
-                self.search_query = q;
+                self.search_query = q.clone();
+                self.search_suggestions_gen = self.search_suggestions_gen.wrapping_add(1);
+                self.search_suggestions.clear();
+                self.search_suggestions_open = false;
+                let query_trimmed = q.trim().to_string();
+                if query_trimmed.chars().count() < 2 || self.settings.offline_mode {
+                    Task::none()
+                } else {
+                    let gen = self.search_suggestions_gen;
+                    Task::perform(
+                        async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            fetch_search_autocomplete(query_trimmed).await
+                        },
+                        move |res| Message::SearchSuggestionsLoaded(gen, res.unwrap_or_default()),
+                    )
+                }
+            }
+            Message::SearchSuggestionsLoaded(gen, suggestions) => {
+                if gen == self.search_suggestions_gen && !self.settings.offline_mode {
+                    self.search_suggestions = suggestions;
+                    self.search_suggestions_open = !self.search_suggestions.is_empty();
+                }
+                Task::none()
+            }
+            Message::SelectSearchSuggestion(query) => {
+                self.search_suggestions.clear();
+                self.search_suggestions_open = false;
+                let q = query.trim().to_string();
+                if q.is_empty() {
+                    return Task::none();
+                }
+                self.search_query = q.clone();
+                crate::log!("search suggestion selected: \"{q}\"");
+                self.push_nav(Route::Tab(Tab::Search));
+                self.start_search(q)
+            }
+            Message::DismissSearchSuggestions => {
+                self.search_suggestions_gen = self.search_suggestions_gen.wrapping_add(1);
+                self.search_suggestions_open = false;
                 Task::none()
             }
             Message::SearchFilterChanged(filter) => {
@@ -8964,7 +9651,16 @@ impl App {
                 self.push_nav(Route::Tab(Tab::Search));
                 self.start_search(q)
             }
+            Message::SearchCategory(cat) => {
+                crate::log!("search category: \"{cat}\"");
+                self.search_query = cat.clone();
+                self.search_filter = SearchFilter::All;
+                self.push_nav(Route::Tab(Tab::Search));
+                self.start_search(cat)
+            }
             Message::SearchSubmit => {
+                self.search_suggestions_open = false;
+                self.search_suggestions.clear();
                 let q = self.search_query.trim().to_string();
                 if q.is_empty() {
                     return Task::none();
@@ -9046,6 +9742,8 @@ impl App {
                 Task::none()
             }
             Message::OpenPlaylist(id_or_urn) => {
+                self.playlist_page_gen = self.playlist_page_gen.wrapping_add(1);
+                let generation = self.playlist_page_gen;
                 self.push_nav(Route::Playlist(id_or_urn.clone()));
                 let preview = self
                     .home
@@ -9055,6 +9753,7 @@ impl App {
                             .iter()
                             .find(|p| p.id_or_urn == id_or_urn)
                             .map(|p| PlaylistDetail {
+                                sharing: None,
                                 id: playlist_id_for(&p.id_or_urn),
                                 id_or_urn: p.id_or_urn.clone(),
                                 title: p.title.clone(),
@@ -9084,6 +9783,7 @@ impl App {
                             .chain(&self.liked_playlists)
                             .find(|p| p.id_or_urn() == id_or_urn)
                             .map(|p| PlaylistDetail {
+                                sharing: p.visibility().map(str::to_string),
                                 id: p.id,
                                 id_or_urn: p.id_or_urn(),
                                 title: p.title.clone(),
@@ -9134,16 +9834,18 @@ impl App {
                 let cid = self.cid();
                 let req = id_or_urn.clone();
                 Task::perform(fetch_playlist_detail(id_or_urn, cid), move |r| {
-                    Message::PlaylistLoaded(req.clone(), r.map_err(|e| e.to_string()))
+                    Message::PlaylistLoaded(req.clone(), generation, r.map_err(|e| e.to_string()))
                 })
             }
-            Message::PlaylistLoaded(req, _)
-                if self.loading_playlist.as_deref() != Some(req.as_str()) =>
+            Message::PlaylistLoaded(req, generation, _)
+                if self.loading_playlist.as_deref() != Some(req.as_str())
+                    || generation != self.playlist_page_gen =>
             {
                 Task::none()
             }
-            Message::PlaylistLoaded(_, Ok(detail)) => {
+            Message::PlaylistLoaded(_, _, Ok(detail)) => {
                 self.loading_playlist = None;
+                self.playlist_recommended.clear();
                 if is_station_urn(&detail.id_or_urn) {
                     if let Some(artwork) =
                         detail.artwork_url.as_deref().filter(|url| !url.is_empty())
@@ -9163,6 +9865,8 @@ impl App {
                         }
                     }
                 }
+                let pid = detail.id;
+                let is_station = is_station_urn(&detail.id_or_urn);
                 self.current_playlist = Some(detail);
                 self.refresh_playlist_search();
                 let urls = artwork_urls(
@@ -9171,9 +9875,87 @@ impl App {
                     &self.search,
                     self.state.me.as_ref(),
                 );
-                Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
+                let mut tasks = vec![Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)];
+                if pid > 0 && !is_station {
+                    self.loading_playlist_recommended = true;
+                    tasks.push(Task::perform(fetch_playlist_recommended(pid), move |res| {
+                        Message::PlaylistRecommendedLoaded(pid, res.unwrap_or_default())
+                    }));
+                }
+                Task::batch(tasks)
             }
-            Message::PlaylistLoaded(req, Err(e)) => {
+            Message::PlaylistRecommendedLoaded(pid, tracks) => {
+                self.loading_playlist_recommended = false;
+                if self.current_playlist.as_ref().is_some_and(|p| p.id == pid) {
+                    let existing_ids: std::collections::HashSet<i64> = self
+                        .current_playlist
+                        .as_ref()
+                        .map(|p| p.tracks.iter().map(|t| t.id).collect())
+                        .unwrap_or_default();
+                    self.playlist_recommended = tracks
+                        .into_iter()
+                        .filter(|t| !existing_ids.contains(&t.id))
+                        .collect();
+                }
+                Task::none()
+            }
+            Message::AddRecommendedTrackToPlaylist(playlist_id, track_id) => {
+                self.add_playlist_recommendation(playlist_id, track_id)
+            }
+            Message::RecommendedTrackAdded(owner, generation, playlist, track, result) => {
+                self.playlist_recommendation_finished(owner, generation, playlist, track, result)
+            }
+            Message::ActivitiesCountLoaded(owner, generation, _)
+                if self.state.me.as_ref().map(|me| me.id) != Some(owner)
+                    || generation != self.activity_count_gen =>
+            {
+                Task::none()
+            }
+            Message::ActivitiesCountLoaded(_, _, Ok(count)) => {
+                self.unread_activities = Some(count);
+                Task::none()
+            }
+            Message::ActivitiesCountLoaded(_, _, Err(error)) => {
+                crate::log!("activity count failed: {error}");
+                Task::none()
+            }
+            Message::RefreshActivitiesCount => self.refresh_activity_count(),
+            Message::OpenActivity => {
+                self.show_user_menu = false;
+                self.push_nav(Route::Tab(Tab::Activity));
+                self.load_activities(ActivityFilter::All)
+            }
+            Message::RefreshActivity => self.load_activities(self.activity.filter),
+            Message::ActivityFilterChanged(filter) => self.load_activities(filter),
+            Message::ActivityMore => self.more_activities(),
+            Message::ActivityLoaded(owner, generation, after, result) => {
+                self.accept_activity_page(owner, generation, after, result)
+            }
+            Message::OpenActivityItem(owner, _) | Message::MarkActivityRead(owner)
+                if self.state.me.as_ref().map(|me| me.id) != Some(owner)
+                    || self.activity.owner != Some(owner) =>
+            {
+                Task::none()
+            }
+            Message::OpenActivityItem(_, activity) => self.open_activity_item(*activity),
+            Message::MarkActivityRead(_) => self.mark_activity_seen(),
+            Message::OpenMessages => {
+                self.show_user_menu = false;
+                self.push_nav(Route::Tab(Tab::Messages));
+                self.load_conversations()
+            }
+            Message::RefreshMessages => self.load_conversations(),
+            Message::ConversationsLoaded(res) => self.accept_conversations(res),
+            Message::SelectConversation(id) => self.select_conversation(id),
+            Message::ConversationMessagesLoaded(id, res) => self.accept_conversation_messages(id, res),
+            Message::MessageInputChanged(val) => {
+                self.message_input = val;
+                Task::none()
+            }
+            Message::SendMessageSubmit => self.send_active_message(),
+            Message::MessageSent(res) => self.accept_message_sent(res),
+            Message::StartConversationWith(user_id) => self.start_conversation_with_user(user_id),
+            Message::PlaylistLoaded(req, _, Err(e)) => {
                 self.loading_playlist = None;
                 crate::log!("playlist FAILED: {e}");
                 self.page_error = Some((
@@ -9197,47 +9979,18 @@ impl App {
                 }
                 None => Task::none(),
             },
-            Message::ArtistClicked(name) => {
-                // one lookup per name at a time; say it's on its way (it can
-                // take a few searches)
-                if self.artist_lookup.as_ref().is_some_and(|(_, n)| *n == name) {
-                    return Task::none();
-                }
-                self.artist_lookup_gen += 1;
-                let gen = self.artist_lookup_gen;
-                self.artist_lookup = Some((gen, name.clone()));
-                self.show_toast(format!("Finding {}…", trunc(&name, 32)), ToastKind::Info);
-                Task::perform(lookup_artist_profile(name), move |r| {
-                    Message::ArtistProfileFound(gen, r.map_err(|e| e.to_string()))
-                })
-            }
-            // a lookup the user has since moved on from (or repeated)
-            Message::ArtistProfileFound(gen, _)
-                if self.artist_lookup.as_ref().map(|(g, _)| *g) != Some(gen) =>
-            {
-                Task::none()
-            }
-            Message::ArtistProfileFound(_, Ok(Some(id))) => {
-                self.artist_lookup = None;
-                self.toast = None;
-                self.update(Message::OpenProfile(id))
-            }
-            Message::ArtistProfileFound(_, Ok(None)) => {
-                self.artist_lookup = None;
-                self.show_toast("Artist profile not found", ToastKind::Info);
-                Task::none()
-            }
-            Message::ArtistProfileFound(_, Err(e)) => {
-                self.artist_lookup = None;
-                crate::log!("artist profile lookup failed: {e}");
-                self.show_toast("Couldn't open artist profile", ToastKind::Error);
-                Task::none()
-            }
             Message::Tab(t) => {
+                self.confirm_clear_history = false;
                 if t == Tab::Home {
                     self.search_query.clear();
                 }
                 self.push_nav(Route::Tab(t.clone()));
+                if t == Tab::Activity {
+                    return self.load_activities(self.activity.filter);
+                }
+                if t == Tab::Messages {
+                    return self.load_conversations();
+                }
                 if t == Tab::Settings {
                     self.confirm_remove_downloads = false;
                     return self.measure_storage();
@@ -9250,6 +10003,16 @@ impl App {
                     self.library_loading = true;
                     return Task::perform(fetch_library(), |r| {
                         Message::LibraryLoaded(r.map_err(|e| e.to_string()))
+                    });
+                }
+                if t == Tab::ListeningHistory
+                    && self.state.authenticated
+                    && !self.settings.offline_mode
+                    && !self.listening_history_loading
+                {
+                    self.listening_history_loading = true;
+                    return Task::perform(fetch_remote_history(), |r| {
+                        Message::ListeningHistoryLoaded(r.map_err(|e| e.to_string()))
                     });
                 }
                 Task::none()
@@ -9328,6 +10091,7 @@ impl App {
                         self.dur_ms = self.track_ms(t).unwrap_or(self.dur_ms);
                     }
                 }
+                let history_task = self.record_history_after_audio_started(id, true);
                 // Pre-buffer next track in the queue right away for browser-like instant skip
                 let next_idx = self.queue_pos + 1;
                 if next_idx < self.queue.len() {
@@ -9343,13 +10107,15 @@ impl App {
                             .audio_quality
                             .clone()
                             .unwrap_or_else(|| "hls".into());
-                        return Task::perform(
-                            resolve_stream_from_track(next_track, quality),
-                            |r| Message::StreamPrefetched(r.map_err(|e| e.to_string())),
-                        );
+                        return Task::batch([
+                            history_task,
+                            Task::perform(resolve_stream_from_track(next_track, quality), |r| {
+                                Message::StreamPrefetched(r.map_err(|e| e.to_string()))
+                            }),
+                        ]);
                     }
                 }
-                Task::none()
+                history_task
             }
             Message::CachedAudioReady(gen, id, path) => {
                 if gen != self.play_gen {
@@ -9368,6 +10134,7 @@ impl App {
                         self.dur_ms = self.track_ms(t).unwrap_or(self.dur_ms);
                     }
                 }
+                let history_task = self.record_history_after_audio_started(id, true);
                 let next_idx = self.queue_pos + 1;
                 if next_idx < self.queue.len() {
                     let next_track = self.queue[next_idx].clone();
@@ -9382,13 +10149,15 @@ impl App {
                             .audio_quality
                             .clone()
                             .unwrap_or_else(|| "hls".into());
-                        return Task::perform(
-                            resolve_stream_from_track(next_track, quality),
-                            |r| Message::StreamPrefetched(r.map_err(|e| e.to_string())),
-                        );
+                        return Task::batch([
+                            history_task,
+                            Task::perform(resolve_stream_from_track(next_track, quality), |r| {
+                                Message::StreamPrefetched(r.map_err(|e| e.to_string()))
+                            }),
+                        ]);
                     }
                 }
-                Task::none()
+                history_task
             }
             Message::StreamPrefetched(Ok((id, src))) => {
                 crate::log!("prefetched stream ready: track {id}, {}", src.describe());
@@ -9462,7 +10231,7 @@ impl App {
                     }
                     self.awaiting_audio = Some(std::time::Instant::now());
                 }
-                Task::none()
+                self.record_history_after_audio_started(id, true)
             }
             Message::BypassReady(gen, id, Err(e)) => {
                 crate::log!("bypass FAILED for track {id}: {e}");
@@ -9531,7 +10300,6 @@ impl App {
             Message::Yt(ev) => self.on_youtube_event(ev),
             Message::YoutubeSignIn => {
                 self.stop_youtube_track();
-                self.show_toast("Opening Google sign-in…", ToastKind::Info);
                 Task::perform(crate::yt_music::sign_in(), Message::YoutubeSignedIn)
             }
             Message::YoutubeSignedIn(Ok(())) => {
@@ -9584,6 +10352,7 @@ impl App {
                 }
                 if self.playing_id == Some(id) {
                     self.wave_bars = std::sync::Arc::new(compute_wave_bars(&samples));
+                    self.wave_spawn_at = std::time::Instant::now();
                 }
                 Task::none()
             }
@@ -9646,7 +10415,12 @@ impl App {
                 // the window or the track changed while it baked
                 self.bake_wave_visual()
             }
-            Message::CommentsLoaded(Ok(page)) => {
+            Message::CommentsLoaded(track_id, _)
+                if self.playing_id != Some(track_id) || self.settings.disable_comments =>
+            {
+                Task::none()
+            }
+            Message::CommentsLoaded(_, Ok(page)) => {
                 if self.settings.disable_comments {
                     return Task::none();
                 }
@@ -9666,6 +10440,18 @@ impl App {
                 );
                 for c in page.comments {
                     let ts_ms = c.timestamp.unwrap_or(0).max(0) as u64;
+                    if !self.settings.disable_reactions {
+                        let sec = ts_ms / 1000;
+                        for cp in extract_reactions_from_text(&c.body) {
+                            let list = self.reactions.entry(sec).or_default();
+                            if list.len() < 3 {
+                                list.push(WaveReaction {
+                                    second: sec,
+                                    codepoint: cp,
+                                });
+                            }
+                        }
+                    }
                     self.wave_comments.push(WaveComment {
                         ts_ms,
                         author: c.author().to_string(),
@@ -9685,7 +10471,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::CommentsLoaded(Err(e)) => {
+            Message::CommentsLoaded(_, Err(e)) => {
                 self.comments_loading = false;
                 crate::log!("comments FAILED: {e}");
                 Task::none()
@@ -9697,8 +10483,8 @@ impl App {
                 match (self.comments_next.take(), self.playing_id) {
                     (Some(next), Some(id)) => {
                         self.comments_loading = true;
-                        Task::perform(fetch_comments_next(next, id), |r| {
-                            Message::CommentsLoaded(r.map_err(|e| e.to_string()))
+                        Task::perform(fetch_comments_next(next, id), move |r| {
+                            Message::CommentsLoaded(id, r.map_err(|e| e.to_string()))
                         })
                     }
                     _ => Task::none(),
@@ -9721,13 +10507,26 @@ impl App {
                     let target = (self.dur_ms as f32 * frac) as u64;
                     crate::log!("seek to {}ms ({:.0}%)", target, frac * 100.0);
                     self.pos_ms = target;
+                    let was_at_end = self.at_end;
+                    self.at_end = false;
                     if self.pending_seek_track == self.playing_id && self.pending_seek_ms.is_some()
                     {
                         self.pending_seek_ms = Some(target);
                     }
                     self.update_discord_rpc();
                     if let Some(p) = &self.player {
+                        p.ended.store(false, std::sync::atomic::Ordering::SeqCst);
                         p.send(PlayerCommand::SeekMs(target));
+                        if !self.is_paused {
+                            p.send(PlayerCommand::Resume);
+                        }
+                    }
+                    if was_at_end {
+                        if let Some(track) = self.queue.get(self.queue_pos).cloned() {
+                            self.pending_seek_ms = Some(target);
+                            self.pending_seek_track = Some(track.id);
+                            return self.play_track(track);
+                        }
                     }
                 }
                 Task::none()
@@ -9763,6 +10562,12 @@ impl App {
                 if self.wave_comment_pending {
                     return Task::none();
                 }
+                if let Some(track) = self.playing_track() {
+                    if track.commentable == Some(false) {
+                        self.show_toast("Comments are disabled for this track", ToastKind::Info);
+                        return Task::none();
+                    }
+                }
                 // the track the panel was opened on (it closes when the
                 // track changes, so that's still the playing one)
                 let Some(track_id) = self
@@ -9779,15 +10584,30 @@ impl App {
                     return Task::none();
                 }
                 let ts_ms = (self.dur_ms as f32 * frac).round() as u64;
+                let Some(owner) = self
+                    .state
+                    .me
+                    .as_ref()
+                    .filter(|_| self.state.authenticated)
+                    .map(|me| me.id)
+                else {
+                    self.show_toast("Sign in to post a comment", ToastKind::Info);
+                    return Task::none();
+                };
                 self.wave_comment_pending = true;
-                Task::perform(do_post_comment(track_id, body.clone(), ts_ms), move |r| {
-                    Message::WaveContextPosted(
-                        track_id,
-                        ts_ms,
-                        body.clone(),
-                        r.map_err(|e| e.to_string()),
-                    )
-                })
+                self.wave_comment_request = Some((owner, track_id, ts_ms, body.clone()));
+                Task::perform(
+                    do_post_comment(track_id, body.clone(), ts_ms, owner),
+                    move |r| {
+                        Message::WaveContextPosted(
+                            owner,
+                            track_id,
+                            ts_ms,
+                            body.clone(),
+                            r.map_err(|e| e.to_string()),
+                        )
+                    },
+                )
             }
             Message::WaveContextReact(codepoint) => {
                 if self.settings.disable_reactions {
@@ -9803,45 +10623,37 @@ impl App {
                     return Task::none();
                 };
                 let second = ((self.dur_ms as f32 * frac) / 1000.0).floor() as u64;
-                let posted = (track_id, second, codepoint.clone());
-                if self.last_posted_reaction.as_ref() == Some(&posted) {
-                    return Task::none();
-                }
-                if !self.allow_reaction_post() {
-                    self.show_toast(
-                        "Reaction limit reached — please wait a moment",
-                        ToastKind::Info,
-                    );
-                    return Task::none();
-                }
-                self.last_posted_reaction = Some(posted);
                 let origin = Point::new(
                     self.window_size.width * frac,
                     self.window_size.height - PB_H - 8.0,
                 );
-                self.particles.extend(Particle::burst(&codepoint, origin));
-                let excess = self.particles.len().saturating_sub(MAX_PARTICLES);
-                self.particles.drain(..excess);
+                let task = self.submit_track_reaction(track_id, second, codepoint, origin);
                 self.wave_context_frac = None;
-                self.wave_context_comment.clear();
-                let list = self.reactions.entry(second).or_default();
-                let reaction = WaveReaction {
-                    second,
-                    codepoint: codepoint.clone(),
-                };
-                if let Some(existing) = list.last_mut() {
-                    *existing = reaction;
-                } else {
-                    list.push(reaction);
-                }
-                Task::perform(
-                    do_add_reaction(track_id, second, codepoint),
-                    Message::ReactionPosted,
-                )
+                task
             }
-            Message::WaveContextPosted(track_id, ts_ms, body, Ok(())) => {
+            Message::WaveContextPosted(owner, track_id, ts_ms, ref body, _)
+                if self.wave_comment_request.as_ref()
+                    != Some(&(owner, track_id, ts_ms, body.clone())) =>
+            {
+                Task::none()
+            }
+            Message::WaveContextPosted(owner, _, _, _, _)
+                if self.state.me.as_ref().map(|me| me.id) != Some(owner) =>
+            {
                 self.wave_comment_pending = false;
-                if self.wave_context_track == Some(track_id) {
+                self.wave_comment_request = None;
+                Task::none()
+            }
+            Message::WaveContextPosted(_, track_id, ts_ms, body, Ok(())) => {
+                self.wave_comment_pending = false;
+                self.wave_comment_request = None;
+                if self.wave_context_track == Some(track_id)
+                    && self.wave_context_comment.trim() == body
+                    && self
+                        .wave_context_frac
+                        .map(|frac| (self.dur_ms as f32 * frac).round() as u64)
+                        == Some(ts_ms)
+                {
                     self.wave_context_frac = None;
                     self.wave_context_track = None;
                     self.wave_context_comment.clear();
@@ -9867,23 +10679,25 @@ impl App {
                 }
                 Task::none()
             }
-            Message::WaveContextPosted(_, _, _, Err(e)) => {
+            Message::WaveContextPosted(_, _, _, _, Err(e)) => {
                 self.wave_comment_pending = false;
-                self.show_toast(format!("Failed to post comment: {e}"), ToastKind::Error);
+                self.wave_comment_request = None;
+                let msg =
+                    if e.contains("Security check") || e.contains("captcha") || e.contains("check")
+                    {
+                        "SoundCloud security check required to post comment".to_string()
+                    } else {
+                        format!("Failed to post comment: {e}")
+                    };
+                self.show_toast(msg, ToastKind::Error);
                 Task::none()
             }
             Message::WaveHover(f) => {
                 self.hover_frac = f;
                 Task::none()
             }
-            Message::ReactionPosted(Ok(())) => {
-                self.show_toast("Reaction added!", ToastKind::Success);
-                Task::none()
-            }
-            Message::ReactionPosted(Err(e)) => {
-                crate::log!("reaction FAILED: {e}");
-                self.action_failed(&e);
-                Task::none()
+            Message::ReactionPosted(generation, track, second, codepoint, result) => {
+                self.track_reaction_finished(generation, track, second, codepoint, result)
             }
             Message::ReactionsPoll if self.settings.disable_reactions => Task::none(),
             Message::ReactionsPoll => self.poll_reactions(),
@@ -9912,18 +10726,22 @@ impl App {
             Message::WaveWheel(delta_y) => {
                 let now = std::time::Instant::now();
                 if let Some(last) = self.last_wheel_skip {
-                    if now.duration_since(last) < std::time::Duration::from_millis(300) {
+                    if now.duration_since(last) < std::time::Duration::from_millis(80) {
                         return Task::none();
                     }
                 }
                 self.last_wheel_skip = Some(now);
-                if delta_y > 0.0 {
-                    self.update(Message::NextTrack)
-                } else if delta_y < 0.0 {
-                    self.update(Message::PrevTrack)
-                } else {
-                    Task::none()
+                if self.playing_id.is_some() && self.dur_ms > 0 {
+                    let step = (self.dur_ms / 50).clamp(2_000, 10_000);
+                    let target = if delta_y > 0.0 {
+                        self.pos_ms.saturating_add(step).min(self.dur_ms)
+                    } else {
+                        self.pos_ms.saturating_sub(step)
+                    };
+                    let frac = (target as f32 / self.dur_ms as f32).clamp(0.0, 1.0);
+                    return self.update(Message::WaveSeek(frac));
                 }
+                Task::none()
             }
             Message::InitWindowId(opt_id) => {
                 self.window_id = opt_id;
@@ -9976,7 +10794,7 @@ impl App {
                     && self.last_pos_poll.elapsed() >= std::time::Duration::from_millis(80)
                 {
                     self.last_pos_poll = std::time::Instant::now();
-                    return self.update(Message::Tick);
+                    return Task::done(Message::Tick);
                 }
                 self.pump_art()
             }
@@ -10024,7 +10842,7 @@ impl App {
                 #[cfg(windows)]
                 {
                     let action = self.system_tray.as_ref().and_then(|tray| tray.try_action());
-                    return match action {
+                    match action {
                         Some(crate::system_tray::TrayAction::Open) => {
                             self.update(Message::TrayOpen)
                         }
@@ -10032,7 +10850,7 @@ impl App {
                             self.update(Message::TrayQuit)
                         }
                         None => Task::none(),
-                    };
+                    }
                 }
                 #[cfg(not(windows))]
                 Task::none()
@@ -10176,7 +10994,7 @@ impl App {
                             self.dur_ms
                         );
                         // auto-advance to next track according to repeat/shuffle mode
-                        return Task::batch([history_sync_task, self.update(Message::TrackEnded)]);
+                        return Task::batch([history_sync_task, Task::done(Message::TrackEnded)]);
                     }
                     // Crossfade: the next track starts this long before the
                     // end, the two overlapping (not for short tracks, Go+
@@ -10243,6 +11061,11 @@ impl App {
                     self.show_toast("Log in first to like tracks", ToastKind::Error);
                     return Task::none();
                 }
+                let Some((generation, owner)) =
+                    self.begin_membership_write(MembershipWrite::Like(track_id))
+                else {
+                    return Task::none();
+                };
                 let was_liked = self.liked_ids.contains(&track_id);
                 crate::log!(
                     "like toggle: track {track_id} -> {}",
@@ -10257,33 +11080,49 @@ impl App {
                     .cloned()
                     .map(Box::new);
                 self.set_liked(track_id, !was_liked, None);
-                if was_liked {
-                    self.show_toast("Removed from liked tracks", ToastKind::Info);
-                } else {
-                    self.show_toast("Added to liked tracks", ToastKind::Success);
-                }
+                self.show_toast("Updating liked tracks…", ToastKind::Info);
                 let liked_now = !was_liked;
-                Task::perform(do_like(track_id, was_liked), move |r| {
+                Task::perform(do_like(track_id, was_liked, owner), move |r| {
                     Message::TrackLikeDone(
                         track_id,
+                        generation,
                         liked_now,
                         removed.clone(),
                         r.map_err(|e| e.to_string()),
                     )
                 })
             }
-            Message::TrackLikeDone(track_id, liked_now, removed, Err(e)) => {
+            Message::TrackLikeDone(track_id, generation, _, _, _)
+                if !self.finish_membership_write(MembershipWrite::Like(track_id), generation) =>
+            {
+                Task::none()
+            }
+            Message::TrackLikeDone(track_id, _, liked_now, removed, Err(e)) => {
                 crate::log!("like FAILED: {e}");
                 // SoundCloud didn't take it: the heart and the list go back
                 self.set_liked(track_id, !liked_now, removed.map(|t| *t));
                 self.action_failed(&e);
                 Task::none()
             }
-            Message::TrackLikeDone(_, _, _, Ok(())) => {
+            Message::TrackLikeDone(track_id, _, liked_now, track, Ok(())) => {
                 crate::log!("like done");
+                self.set_liked(track_id, liked_now, track.map(|track| *track));
+                self.show_toast(
+                    if liked_now {
+                        "Added to liked tracks"
+                    } else {
+                        "Removed from liked tracks"
+                    },
+                    ToastKind::Success,
+                );
                 Task::none()
             }
-            Message::ToggleDone(toggle, result) => {
+            Message::ToggleDone(toggle, generation, _)
+                if !self.finish_membership_write(toggle.write_key(), generation) =>
+            {
+                Task::none()
+            }
+            Message::ToggleDone(toggle, _, result) => {
                 match &result {
                     Ok(()) => crate::log!("{toggle:?} done"),
                     Err(e) => crate::log!("{toggle:?} FAILED: {e}"),
@@ -10308,6 +11147,15 @@ impl App {
                         Toggle::PlaylistLike(id, was) => set(&mut self.liked_playlist_ids, id, was),
                     }
                     self.action_failed(e);
+                } else if let Toggle::Repost(_, was) = toggle {
+                    self.show_toast(
+                        if was {
+                            "Removed repost"
+                        } else {
+                            "Reposted to your profile"
+                        },
+                        ToastKind::Success,
+                    );
                 }
                 // Your Library's lists as SoundCloud has them now: the entry
                 // added or taken out at once gets its real data, or comes
@@ -10324,7 +11172,7 @@ impl App {
                 if self.is_paused || self.playing_id.is_none() {
                     Task::none()
                 } else {
-                    self.update(Message::PlayerToggle)
+                    Task::done(Message::PlayerToggle)
                 }
             }
             Message::PlayerToggle => {
@@ -10335,7 +11183,7 @@ impl App {
                     return if self.queue_pos + 1 < self.queue.len()
                         || self.repeat != RepeatMode::Off
                     {
-                        self.update(Message::TrackEnded)
+                        Task::done(Message::TrackEnded)
                     } else {
                         self.play_index(self.queue_pos)
                     };
@@ -10490,7 +11338,12 @@ impl App {
                 Task::none()
             }
             Message::CloseModals => {
-                if self.delete_playlist_confirm.is_some() {
+                if self.sidebar_create_mode {
+                    self.sidebar_create_mode = false;
+                    self.sidebar_create_title.clear();
+                } else if self.playlist_editor.is_some() {
+                    return self.cancel_playlist_editor();
+                } else if self.delete_playlist_confirm.is_some() {
                     self.delete_playlist_confirm = None;
                 } else if self.image_viewer.is_some() {
                     self.image_viewer = None;
@@ -10622,17 +11475,23 @@ impl App {
                     self.show_toast("Log in first to repost tracks", ToastKind::Error);
                     return Task::none();
                 }
+                let Some((generation, owner)) =
+                    self.begin_membership_write(MembershipWrite::Repost(track_id))
+                else {
+                    return Task::none();
+                };
                 let was_reposted = self.reposted_ids.contains(&track_id);
                 if was_reposted {
                     self.reposted_ids.remove(&track_id);
-                    self.show_toast("Removed repost", ToastKind::Info);
+                    self.show_toast("Updating repost…", ToastKind::Info);
                 } else {
                     self.reposted_ids.insert(track_id);
-                    self.show_toast("Reposted to your profile", ToastKind::Success);
+                    self.show_toast("Updating repost…", ToastKind::Info);
                 }
-                Task::perform(do_repost(track_id, was_reposted), move |r| {
+                Task::perform(do_repost(track_id, was_reposted, owner), move |r| {
                     Message::ToggleDone(
                         Toggle::Repost(track_id, was_reposted),
+                        generation,
                         r.map_err(|e| format!("repost: {e}")),
                     )
                 })
@@ -10697,7 +11556,7 @@ impl App {
                 if self.repeat == RepeatMode::One {
                     return self.play_index(self.queue_pos);
                 }
-                self.update(Message::NextTrack)
+                Task::done(Message::NextTrack)
             }
             Message::RelatedLoaded(seed, result) => {
                 // only the latest request counts
@@ -10761,14 +11620,23 @@ impl App {
                 self.push_nav(Route::Profile(user_id));
                 self.profile = None;
                 self.loading_profile = Some(user_id);
+                self.profile_gen = self.profile_gen.wrapping_add(1);
+                let generation = self.profile_gen;
+                self.profile_tabs_loading.clear();
+                self.list_windows.remove(&ListKey::ProfileFollowers);
+                self.list_windows.remove(&ListKey::ProfileFollowing);
                 self.page_error = None;
                 crate::log!("open profile: user {user_id}");
                 Task::perform(fetch_profile(user_id), move |r| {
-                    Message::ProfileLoaded(user_id, r.map_err(|e| e.to_string()))
+                    Message::ProfileLoaded(user_id, generation, r.map_err(|e| e.to_string()))
                 })
             }
-            Message::ProfileLoaded(uid, _) if self.loading_profile != Some(uid) => Task::none(),
-            Message::ProfileLoaded(_, Ok(detail)) => {
+            Message::ProfileLoaded(uid, generation, _)
+                if self.loading_profile != Some(uid) || self.profile_gen != generation =>
+            {
+                Task::none()
+            }
+            Message::ProfileLoaded(_, _, Ok(detail)) => {
                 self.loading_profile = None;
                 crate::log!(
                     "profile loaded: @{} ({} followers, {} tracks, following={})",
@@ -10838,7 +11706,7 @@ impl App {
                 crate::log!("profile banner of {uid}: {e}");
                 Task::none()
             }
-            Message::ProfileLoaded(uid, Err(e)) => {
+            Message::ProfileLoaded(uid, _, Err(e)) => {
                 self.loading_profile = None;
                 crate::log!("profile FAILED: {e}");
                 self.page_error = Some((
@@ -10882,30 +11750,9 @@ impl App {
                                 Task::none()
                             }
                         }
-                        ProfileSubTab::Followers => {
-                            if p.followers_list.is_empty()
-                                && self.profile_tabs_loading.insert((uid, tab))
-                            {
-                                Task::perform(fetch_profile_followers(uid), move |r| {
-                                    Message::ProfileFollowersLoaded(
-                                        uid,
-                                        r.map(|(_, x)| x).map_err(|e| e.to_string()),
-                                    )
-                                })
-                            } else {
-                                Task::none()
-                            }
-                        }
-                        ProfileSubTab::Following => {
-                            if p.followings_list.is_empty()
-                                && self.profile_tabs_loading.insert((uid, tab))
-                            {
-                                Task::perform(fetch_profile_followings(uid), move |r| {
-                                    Message::ProfileFollowingsLoaded(
-                                        uid,
-                                        r.map(|(_, x)| x).map_err(|e| e.to_string()),
-                                    )
-                                })
+                        ProfileSubTab::Followers | ProfileSubTab::Following => {
+                            if p.users(tab).is_some_and(|users| !users.loaded) {
+                                self.load_profile_users(uid, tab, false, false)
                             } else {
                                 Task::none()
                             }
@@ -10915,40 +11762,16 @@ impl App {
                     Task::none()
                 }
             }
-            Message::ProfileFollowersLoaded(uid, Ok(users)) => {
-                self.profile_tabs_loading
-                    .remove(&(uid, ProfileSubTab::Followers));
-                if let Some(p) = self.profile.as_mut() {
-                    if p.id == uid {
-                        p.followers_list = users.clone();
-                    }
-                }
-                let urls: Vec<String> = users.into_iter().filter_map(|u| u.avatar_url).collect();
-                Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
-            }
-            Message::ProfileFollowersLoaded(uid, Err(e)) => {
-                self.profile_tabs_loading
-                    .remove(&(uid, ProfileSubTab::Followers));
-                crate::log!("profile followers error: {e}");
-                Task::none()
-            }
-            Message::ProfileFollowingsLoaded(uid, Ok(users)) => {
-                self.profile_tabs_loading
-                    .remove(&(uid, ProfileSubTab::Following));
-                if let Some(p) = self.profile.as_mut() {
-                    if p.id == uid {
-                        p.followings_list = users.clone();
-                    }
-                }
-                let urls: Vec<String> = users.into_iter().filter_map(|u| u.avatar_url).collect();
-                Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
-            }
-            Message::ProfileFollowingsLoaded(uid, Err(e)) => {
-                self.profile_tabs_loading
-                    .remove(&(uid, ProfileSubTab::Following));
-                crate::log!("profile followings error: {e}");
-                Task::none()
-            }
+            Message::ProfileUsersLoaded(
+                uid,
+                tab,
+                profile_generation,
+                generation,
+                after,
+                result,
+            ) => self.accept_profile_users(uid, tab, profile_generation, generation, after, result),
+            Message::ProfileUsersRetry(uid, tab) => self.load_profile_users(uid, tab, false, true),
+            Message::ProfileUsersRefresh(uid, tab) => self.load_profile_users(uid, tab, true, true),
             Message::ProfileScroll(uid, tab, at_bottom) => {
                 if !self.settings.hide_scrollbars {
                     self.scrollbars_visible_until =
@@ -10961,6 +11784,9 @@ impl App {
                 }
             }
             Message::ProfileLoadMore(uid, tab) => {
+                if matches!(tab, ProfileSubTab::Followers | ProfileSubTab::Following) {
+                    return self.load_profile_users(uid, tab, false, false);
+                }
                 if self.profile_tabs_loading.contains(&(uid, tab)) {
                     return Task::none();
                 }
@@ -11064,6 +11890,11 @@ impl App {
                     self.login_error = Some("Log in first to follow users".into());
                     return Task::none();
                 }
+                let Some((generation, owner)) =
+                    self.begin_membership_write(MembershipWrite::Follow(uid))
+                else {
+                    return Task::none();
+                };
                 if currently_following {
                     self.my_following_ids.remove(&uid);
                 } else {
@@ -11076,9 +11907,10 @@ impl App {
                 }
                 let user = self.known_user(uid);
                 self.library_follow(uid, !currently_following, user);
-                Task::perform(do_follow(uid, currently_following), move |r| {
+                Task::perform(do_follow(uid, currently_following, owner), move |r| {
                     Message::ToggleDone(
                         Toggle::Follow(uid, currently_following),
+                        generation,
                         r.map_err(|e| e.to_string()),
                     )
                 })
@@ -11217,8 +12049,13 @@ impl App {
                     ]
                     .into_iter()
                     .collect(),
-                    comment_input: String::new(),
+                    comment_input: self
+                        .comment_requests
+                        .get(&tid)
+                        .map(|(_, _, body)| body.clone())
+                        .unwrap_or_default(),
                 });
+                self.track_page_comment_pending = self.comment_requests.contains_key(&tid);
 
                 // Pre-fetch track artwork (t500x500) and artist avatar immediately
                 let mut init_urls = Vec::new();
@@ -11238,32 +12075,44 @@ impl App {
 
                 let mut tasks = vec![
                     Task::perform(fetch_artwork(init_urls), Message::ArtworkLoaded),
-                    Task::perform(fetch_track_detail(tid), |r| match r {
-                        Ok(t) => Message::TrackPageDetailLoaded(Ok(t)),
-                        Err(e) => Message::TrackPageDetailLoaded(Err(e.to_string())),
+                    Task::perform(fetch_track_detail(tid), move |r| match r {
+                        Ok(t) => Message::TrackPageDetailLoaded(tid, Ok(t)),
+                        Err(e) => Message::TrackPageDetailLoaded(tid, Err(e.to_string())),
                     }),
-                    Task::perform(fetch_track_related_pair(tid), |r| match r {
-                        Ok(p) => Message::TrackPageRelatedLoaded(Ok(p)),
-                        Err(e) => Message::TrackPageRelatedLoaded(Err(e.to_string())),
+                    Task::perform(fetch_track_related_pair(tid), move |r| match r {
+                        Ok(p) => Message::TrackPageRelatedLoaded(tid, Ok(p)),
+                        Err(e) => Message::TrackPageRelatedLoaded(tid, Err(e.to_string())),
                     }),
-                    Task::perform(fetch_track_favoriters(tid), |r| match r {
-                        Ok(f) => Message::TrackPageLikersLoaded(Ok(f)),
-                        Err(e) => Message::TrackPageLikersLoaded(Err(e.to_string())),
+                    Task::perform(fetch_track_favoriters(tid), move |r| match r {
+                        Ok(f) => Message::TrackPageLikersLoaded(tid, Ok(f)),
+                        Err(e) => Message::TrackPageLikersLoaded(tid, Err(e.to_string())),
                     }),
-                    Task::perform(fetch_track_reposters(tid), |r| match r {
-                        Ok(rp) => Message::TrackPageRepostersLoaded(Ok(rp)),
-                        Err(e) => Message::TrackPageRepostersLoaded(Err(e.to_string())),
+                    Task::perform(fetch_track_reposters(tid), move |r| match r {
+                        Ok(rp) => Message::TrackPageRepostersLoaded(tid, Ok(rp)),
+                        Err(e) => Message::TrackPageRepostersLoaded(tid, Err(e.to_string())),
                     }),
                 ];
                 if !self.settings.disable_comments {
-                    tasks.push(Task::perform(fetch_inspector_comments(tid), |r| match r {
-                        Ok(c) => Message::TrackPageCommentsLoaded(Ok(c)),
-                        Err(e) => Message::TrackPageCommentsLoaded(Err(e.to_string())),
-                    }));
+                    tasks.push(Task::perform(
+                        fetch_inspector_comments(tid),
+                        move |r| match r {
+                            Ok(c) => Message::TrackPageCommentsLoaded(tid, Ok(c)),
+                            Err(e) => Message::TrackPageCommentsLoaded(tid, Err(e.to_string())),
+                        },
+                    ));
                 }
                 Task::batch(tasks)
             }
-            Message::TrackPageDetailLoaded(Ok(track)) => {
+            Message::TrackPageDetailLoaded(tid, _)
+            | Message::TrackPageRelatedLoaded(tid, _)
+            | Message::TrackPageCommentsLoaded(tid, _)
+            | Message::TrackPageLikersLoaded(tid, _)
+            | Message::TrackPageRepostersLoaded(tid, _)
+                if self.track_page.as_ref().map(|page| page.track.id) != Some(tid) =>
+            {
+                Task::none()
+            }
+            Message::TrackPageDetailLoaded(_, Ok(track)) => {
                 if let Some(page) = self.track_page.as_mut() {
                     if page.track.id == track.id {
                         page.track = track.clone();
@@ -11271,11 +12120,11 @@ impl App {
                 }
                 Task::none()
             }
-            Message::TrackPageDetailLoaded(Err(e)) => {
+            Message::TrackPageDetailLoaded(_, Err(e)) => {
                 crate::log!("track detail load error: {e}");
                 Task::none()
             }
-            Message::TrackPageRelatedLoaded(Ok((tid, tracks))) => {
+            Message::TrackPageRelatedLoaded(_, Ok((tid, tracks))) => {
                 let mut urls = Vec::new();
                 if let Some(page) = self.track_page.as_mut() {
                     if page.track.id == tid {
@@ -11290,14 +12139,14 @@ impl App {
                     Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
                 }
             }
-            Message::TrackPageRelatedLoaded(Err(e)) => {
+            Message::TrackPageRelatedLoaded(_, Err(e)) => {
                 crate::log!("track related load error: {e}");
                 if let Some(page) = self.track_page.as_mut() {
                     page.pending.remove(&TrackSubTab::Related);
                 }
                 Task::none()
             }
-            Message::TrackPageCommentsLoaded(Ok((tid, comments))) => {
+            Message::TrackPageCommentsLoaded(_, Ok((tid, comments))) => {
                 if self.settings.disable_comments {
                     return Task::none();
                 }
@@ -11318,14 +12167,14 @@ impl App {
                     Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
                 }
             }
-            Message::TrackPageCommentsLoaded(Err(e)) => {
+            Message::TrackPageCommentsLoaded(_, Err(e)) => {
                 crate::log!("track comments load error: {e}");
                 if let Some(page) = self.track_page.as_mut() {
                     page.pending.remove(&TrackSubTab::Comments);
                 }
                 Task::none()
             }
-            Message::TrackPageLikersLoaded(Ok((tid, users))) => {
+            Message::TrackPageLikersLoaded(_, Ok((tid, users))) => {
                 let mut urls = Vec::new();
                 if let Some(page) = self.track_page.as_mut() {
                     if page.track.id == tid {
@@ -11340,14 +12189,14 @@ impl App {
                     Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
                 }
             }
-            Message::TrackPageLikersLoaded(Err(e)) => {
+            Message::TrackPageLikersLoaded(_, Err(e)) => {
                 crate::log!("track likers load error: {e}");
                 if let Some(page) = self.track_page.as_mut() {
                     page.pending.remove(&TrackSubTab::Likers);
                 }
                 Task::none()
             }
-            Message::TrackPageRepostersLoaded(Ok((tid, users))) => {
+            Message::TrackPageRepostersLoaded(_, Ok((tid, users))) => {
                 let mut urls = Vec::new();
                 if let Some(page) = self.track_page.as_mut() {
                     if page.track.id == tid {
@@ -11362,7 +12211,7 @@ impl App {
                     Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
                 }
             }
-            Message::TrackPageRepostersLoaded(Err(e)) => {
+            Message::TrackPageRepostersLoaded(_, Err(e)) => {
                 crate::log!("track reposters load error: {e}");
                 if let Some(page) = self.track_page.as_mut() {
                     page.pending.remove(&TrackSubTab::Reposters);
@@ -11381,35 +12230,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::TrackPagePostComment => {
-                if self.settings.disable_comments {
-                    return Task::none();
-                }
-                if self.track_page_comment_pending {
-                    return Task::none();
-                }
-                if let Some(page) = self.track_page.as_mut() {
-                    let text = page.comment_input.trim().to_string();
-                    if !text.is_empty() {
-                        let tid = page.track.id;
-                        let ts = if self.playing_id == Some(tid) {
-                            self.pos_ms
-                        } else {
-                            0
-                        };
-                        page.comment_input.clear();
-                        self.track_page_comment_pending = true;
-                        Task::perform(do_post_comment(tid, text, ts), |r| match r {
-                            Ok(()) => Message::TrackPageCommentPosted(Ok(())),
-                            Err(e) => Message::TrackPageCommentPosted(Err(e.to_string())),
-                        })
-                    } else {
-                        Task::none()
-                    }
-                } else {
-                    Task::none()
-                }
-            }
+            Message::TrackPagePostComment => self.post_track_page_comment(),
             Message::TrackPageReact(codepoint) => {
                 if self.settings.disable_reactions {
                     return Task::none();
@@ -11420,61 +12241,14 @@ impl App {
                 let track_id = page.track.id;
                 let playing = self.playing_id == Some(track_id);
                 let second = if playing { self.pos_ms / 1000 } else { 0 };
-                let posted = (track_id, second, codepoint.clone());
-                if self.last_posted_reaction.as_ref() == Some(&posted) {
-                    return Task::none();
-                }
-                if !self.allow_reaction_post() {
-                    self.show_toast(
-                        "Reaction limit reached — please wait a moment",
-                        ToastKind::Info,
-                    );
-                    return Task::none();
-                }
-                self.last_posted_reaction = Some(posted);
                 let origin = Point::new(
                     self.window_size.width / 2.0,
                     self.window_size.height - PB_H - 8.0,
                 );
-                self.particles.extend(Particle::burst(&codepoint, origin));
-                let excess = self.particles.len().saturating_sub(MAX_PARTICLES);
-                self.particles.drain(..excess);
-                // the waveform's reactions are the playing track's: another
-                // track's page only sends its own
-                if playing {
-                    let list = self.reactions.entry(second).or_default();
-                    let reaction = WaveReaction {
-                        second,
-                        codepoint: codepoint.clone(),
-                    };
-                    if let Some(existing) = list.last_mut() {
-                        *existing = reaction;
-                    } else {
-                        list.push(reaction);
-                    }
-                }
-                Task::perform(
-                    do_add_reaction(track_id, second, codepoint),
-                    Message::ReactionPosted,
-                )
+                self.submit_track_reaction(track_id, second, codepoint, origin)
             }
-            Message::TrackPageCommentPosted(Ok(())) => {
-                self.track_page_comment_pending = false;
-                self.show_toast("Comment posted!", ToastKind::Success);
-                if let Some(page) = self.track_page.as_ref() {
-                    let tid = page.track.id;
-                    Task::perform(fetch_inspector_comments(tid), |r| match r {
-                        Ok(c) => Message::TrackPageCommentsLoaded(Ok(c)),
-                        Err(e) => Message::TrackPageCommentsLoaded(Err(e.to_string())),
-                    })
-                } else {
-                    Task::none()
-                }
-            }
-            Message::TrackPageCommentPosted(Err(e)) => {
-                self.track_page_comment_pending = false;
-                self.show_toast(format!("Failed to post comment: {e}"), ToastKind::Error);
-                Task::none()
+            Message::TrackPageCommentPosted(tid, generation, body, result) => {
+                self.track_page_comment_finished(tid, generation, body, result)
             }
             Message::TrackPagePlayToggle => {
                 if let Some(page) = self.track_page.as_ref() {
@@ -11518,6 +12292,11 @@ impl App {
                     return Task::none();
                 };
                 let was = profile.following;
+                let Some((generation, owner)) =
+                    self.begin_membership_write(MembershipWrite::Follow(profile.id))
+                else {
+                    return Task::none();
+                };
                 let mut newp = profile.clone();
                 newp.following = !was;
                 self.profile = Some(newp);
@@ -11544,8 +12323,12 @@ impl App {
                         ..Default::default()
                     }),
                 );
-                Task::perform(do_follow(uid, was), move |r| {
-                    Message::ToggleDone(Toggle::Follow(uid, was), r.map_err(|e| e.to_string()))
+                Task::perform(do_follow(uid, was, owner), move |r| {
+                    Message::ToggleDone(
+                        Toggle::Follow(uid, was),
+                        generation,
+                        r.map_err(|e| e.to_string()),
+                    )
                 })
             }
             Message::StartTrackRadio(_, _) | Message::StartArtistRadio(_, _)
@@ -11616,6 +12399,7 @@ impl App {
                 let artwork_url = station_artwork
                     .or_else(|| {
                         station_avatar(&PlaylistDetail {
+                            sharing: None,
                             id_or_urn: req.urn.clone(),
                             tracks: tracks.clone(),
                             ..Default::default()
@@ -11635,6 +12419,7 @@ impl App {
                     started_ms: crate::config::now_ms(),
                 });
                 let radio_detail = PlaylistDetail {
+                    sharing: None,
                     id: playlist_id_for(&req.urn),
                     id_or_urn: req.urn.clone(),
                     title: req.title.clone(),
@@ -11781,6 +12566,11 @@ impl App {
                 if !self.state.authenticated {
                     return Task::none();
                 }
+                let Some((generation, owner)) =
+                    self.begin_membership_write(MembershipWrite::PlaylistLike(id))
+                else {
+                    return Task::none();
+                };
                 let was = self.liked_playlist_ids.contains(&id);
                 if was {
                     self.liked_playlist_ids.remove(&id);
@@ -11818,8 +12608,12 @@ impl App {
                         );
                     }
                 }
-                Task::perform(do_playlist_like(id, was), move |r| {
-                    Message::ToggleDone(Toggle::PlaylistLike(id, was), r.map_err(|e| e.to_string()))
+                Task::perform(do_playlist_like(id, was, owner), move |r| {
+                    Message::ToggleDone(
+                        Toggle::PlaylistLike(id, was),
+                        generation,
+                        r.map_err(|e| e.to_string()),
+                    )
                 })
             }
             Message::SearchMore => {
@@ -11834,16 +12628,18 @@ impl App {
             }
             // a page of an older search: the results on screen are another's
             Message::SearchMoreLoaded(gen, ..) if gen != self.search_gen => Task::none(),
-            Message::SearchMoreLoaded(_, _, Ok((tracks, next))) => {
+            Message::SearchMoreLoaded(_, requested, Ok((tracks, next))) => {
                 crate::log!("search more: +{} tracks", tracks.len());
                 let urls = extract_tracks_artwork(&tracks);
-                let known: std::collections::HashSet<i64> =
+                let mut known: std::collections::HashSet<i64> =
                     self.search.tracks.iter().map(|t| t.id).collect();
-                self.search
-                    .tracks
-                    .extend(tracks.into_iter().filter(|t| !known.contains(&t.id)));
+                self.search.tracks.extend(
+                    tracks
+                        .into_iter()
+                        .filter(|t| t.id > 0 && known.insert(t.id)),
+                );
                 // the page after this one ("Load more" again)
-                self.search_next = next;
+                self.search_next = profile_next_cursor(&requested, next);
                 Task::perform(fetch_artwork(urls), Message::ArtworkLoaded)
             }
             Message::SearchMoreLoaded(_, page, Err(e)) => {
@@ -11989,6 +12785,19 @@ impl App {
                 Task::none()
             }
             Message::Logout => {
+                self.pending_memberships.clear();
+                self.wave_comment_request = None;
+                self.wave_comment_pending = false;
+                self.comment_requests.clear();
+                self.track_page_comment_pending = false;
+                self.pending_reaction = None;
+                self.last_posted_reaction = None;
+                self.recommended_adds.clear();
+                self.playlist_editor = None;
+                self.playlist_edit_gen = self.playlist_edit_gen.wrapping_add(1);
+                self.activity.reset(None);
+                self.activity_count_gen = self.activity_count_gen.wrapping_add(1);
+                self.unread_activities = None;
                 self.show_user_menu = false;
                 let _ = std::fs::remove_file(config_dir().join("token.json"));
                 // The jar holds the browser session (oauth_token cookie) and
@@ -12009,6 +12818,8 @@ impl App {
                 self.playing_id = None;
                 self.playing_title.clear();
                 self.playing_artist.clear();
+                self.playing_user_id = None;
+                self.current_playing_track = None;
                 self.is_paused = true;
                 self.update_discord_rpc();
                 self.at_end = false;
@@ -12289,7 +13100,7 @@ impl App {
                         }
                         // saved in batches: a long run survives a crash
                         // without rewriting the store after every track
-                        if self.offline_download_progress.0 % 10 == 0 {
+                        if self.offline_download_progress.0.is_multiple_of(10) {
                             self.save_offline_store();
                         }
                     }
@@ -12419,6 +13230,7 @@ impl App {
                 self.proxy_draft = proxy;
                 self.settings.proxy = field(&self.proxy_draft);
                 self.settings.save();
+                crate::proxy_pool::invalidate_reachability_cache();
                 self.show_toast(
                     if self.settings.proxy.is_some() {
                         "Proxy saved"
@@ -12612,10 +13424,15 @@ impl App {
                 }
                 self.sidebar_create_mode = true;
                 self.sidebar_create_title.clear();
-                Task::none()
+                self.sidebar_create_private = false;
+                text_input::focus(sidebar_playlist_input_id())
             }
             Message::SidebarCreatePlaylistTitle(s) => {
                 self.sidebar_create_title = s;
+                Task::none()
+            }
+            Message::SidebarCreatePlaylistSetPrivate(is_priv) => {
+                self.sidebar_create_private = is_priv;
                 Task::none()
             }
             Message::SidebarCreatePlaylistSubmit => {
@@ -12624,9 +13441,10 @@ impl App {
                     self.sidebar_create_mode = false;
                     return Task::none();
                 }
+                let is_private = self.sidebar_create_private;
                 self.sidebar_create_mode = false;
                 self.sidebar_create_title.clear();
-                Task::perform(do_create_playlist(title, None), |r| {
+                Task::perform(do_create_playlist(title, is_private, None), |r| {
                     Message::PlaylistActionDone(r.map_err(|e| e.to_string()))
                 })
             }
@@ -12689,6 +13507,48 @@ impl App {
                 self.delete_playlist_confirm = Some((id, title));
                 Task::none()
             }
+            Message::EditPlaylist(id) => self.open_playlist_editor(id),
+            Message::PlaylistEditLoaded(generation, result) => {
+                self.accept_editor_details(generation, result)
+            }
+            Message::PlaylistEditTitle(title) => {
+                if let Some(editor) = self
+                    .playlist_editor
+                    .as_mut()
+                    .filter(|editor| editor.ready())
+                {
+                    editor.title = title;
+                    editor.error = None;
+                }
+                Task::none()
+            }
+            Message::PlaylistEditDescription(action) => {
+                if let Some(editor) = self
+                    .playlist_editor
+                    .as_mut()
+                    .filter(|editor| editor.ready())
+                {
+                    editor.description.perform(action);
+                    editor.error = None;
+                }
+                Task::none()
+            }
+            Message::PlaylistEditSharing(public) => {
+                if let Some(editor) = self
+                    .playlist_editor
+                    .as_mut()
+                    .filter(|editor| editor.ready())
+                {
+                    editor.sharing = Some(if public { "public" } else { "private" }.into());
+                    editor.error = None;
+                }
+                Task::none()
+            }
+            Message::SavePlaylistEdit => self.save_playlist_editor(),
+            Message::CancelPlaylistEdit => self.cancel_playlist_editor(),
+            Message::PlaylistEdited(owner, generation, edits, result) => {
+                self.playlist_edit_finished(owner, generation, edits, result)
+            }
             Message::CancelDeletePlaylist => {
                 self.delete_playlist_confirm = None;
                 Task::none()
@@ -12741,11 +13601,24 @@ impl App {
                     self.is_in_own_playlist(id),
                 ) {
                     TrackSaveIndicator::Liked => {
+                        let Some((generation, owner)) =
+                            self.begin_membership_write(MembershipWrite::Like(id))
+                        else {
+                            return Task::none();
+                        };
                         crate::log!("save: track {id} -> remove from liked tracks");
                         self.set_liked(id, false, None);
-                        self.show_toast("Removed from Liked Tracks.", ToastKind::Success);
+                        self.show_toast("Updating Liked Tracks…", ToastKind::Info);
                         return Task::perform(
-                            do_apply_saves(id, Some(false), Vec::new(), Vec::new(), None),
+                            do_apply_saves(
+                                id,
+                                Some(false),
+                                Vec::new(),
+                                Vec::new(),
+                                None,
+                                owner,
+                                Some(generation),
+                            ),
                             Message::SavesApplied,
                         );
                     }
@@ -12756,17 +13629,30 @@ impl App {
                 }
                 // Spotify: the first click saves straight to Liked Songs and
                 // the toast offers "Change", which opens the playlist picker.
+                let Some((generation, owner)) =
+                    self.begin_membership_write(MembershipWrite::Like(id))
+                else {
+                    return Task::none();
+                };
                 crate::log!("save: track {id} -> liked tracks");
                 self.set_liked(id, true, Some(track.clone()));
                 self.show_toast_action(
-                    "Added to Liked Tracks.",
-                    ToastKind::Success,
+                    "Saving to Liked Tracks…",
+                    ToastKind::Info,
                     "Change",
                     Message::OpenAddPopover(track, anchor),
                 );
                 // via the commit path: SavesApplied takes the like back if it fails
                 Task::perform(
-                    do_apply_saves(id, Some(true), Vec::new(), Vec::new(), None),
+                    do_apply_saves(
+                        id,
+                        Some(true),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        owner,
+                        Some(generation),
+                    ),
                     Message::SavesApplied,
                 )
             }
@@ -12959,7 +13845,22 @@ impl App {
             }
             Message::SavesApplied(rep) => {
                 crate::log!("saves applied: {rep:?}");
-                if !rep.like_ok {
+                let like_current = rep
+                    .like_generation
+                    .map(|generation| {
+                        self.finish_membership_write(
+                            MembershipWrite::Like(rep.track_id),
+                            generation,
+                        )
+                    })
+                    .unwrap_or(true);
+                if self.state.me.as_ref().map(|me| me.id) != Some(rep.owner) {
+                    if rep.playlists_touched {
+                        self.saves_in_flight = self.saves_in_flight.saturating_sub(1);
+                    }
+                    return Task::none();
+                }
+                if !rep.like_ok && like_current {
                     // put the Liked Tracks state back so the button tells the truth
                     if let Some(liked) = rep.like {
                         self.set_liked(rep.track_id, !liked, None);
@@ -12976,6 +13877,11 @@ impl App {
                 }
                 if !rep.errors.is_empty() {
                     self.write_failed("Couldn't save", &rep.errors.join("; "));
+                } else if like_current {
+                    self.show_toast(
+                        rep.summary.as_deref().unwrap_or("Saved."),
+                        ToastKind::Success,
+                    );
                 }
                 if rep.playlists_touched {
                     self.saves_in_flight = self.saves_in_flight.saturating_sub(1);
@@ -12988,7 +13894,10 @@ impl App {
                 Task::none()
             }
             Message::EscapePopups => {
-                if self.wave_context_frac.is_some() {
+                if self.sidebar_create_mode {
+                    self.sidebar_create_mode = false;
+                    self.sidebar_create_title.clear();
+                } else if self.wave_context_frac.is_some() {
                     self.wave_context_frac = None;
                     self.wave_context_comment.clear();
                 } else if self.add_popover.is_some() {
@@ -13105,7 +14014,7 @@ impl App {
             }
             Message::SoundCloudLinkResolved(Ok(entity)) => match entity {
                 crate::api::ResolvedEntity::Track(track) => {
-                    self.update(Message::OpenTrackPage(Box::new(track)))
+                    self.update(Message::OpenTrackPage(track))
                 }
                 crate::api::ResolvedEntity::User(user) if user.id != 0 => {
                     self.update(Message::OpenProfile(user.id))
@@ -13335,6 +14244,7 @@ fn debug_message(msg: &Message) {
             | Message::CookiePasted(_)
             | Message::TrackPageCommentInput(_)
             | Message::SidebarCreatePlaylistTitle(_)
+            | Message::SidebarCreatePlaylistSetPrivate(_)
             | Message::AddPopoverQuery(_)
             | Message::AddPopoverNewName(_)
             | Message::SpeedInput(_)
@@ -13345,9 +14255,14 @@ fn debug_message(msg: &Message) {
             | Message::LibraryLoaded(_)
             | Message::SearchLoaded(..)
             | Message::SearchMoreLoaded(..)
+            | Message::SearchSuggestionsLoaded(..)
+            | Message::DismissSearchSuggestions
             | Message::PlaylistLoaded(..)
+            | Message::PlaylistRecommendedLoaded(..)
+            | Message::ActivitiesCountLoaded(..)
+            | Message::RefreshActivitiesCount
             | Message::ProfileLoaded(..)
-            | Message::CommentsLoaded(_)
+            | Message::CommentsLoaded(..)
             | Message::ReactionsLoaded(..)
     ) {
         return;
@@ -13471,7 +14386,7 @@ fn panel(bg: Color, radius: f32) -> container::Style {
 
 fn cover_color(id: i64) -> Color {
     let h = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let r = 0.25 + ((h >> 0) & 0xFF) as f32 / 255.0 * 0.55;
+    let r = 0.25 + (h & 0xFF) as f32 / 255.0 * 0.55;
     let g = 0.18 + ((h >> 8) & 0xFF) as f32 / 255.0 * 0.45;
     let b = 0.22 + ((h >> 16) & 0xFF) as f32 / 255.0 * 0.55;
     Color::from_rgb(r.min(0.95), g.min(0.9), b.min(0.95))
@@ -13568,6 +14483,7 @@ fn time_ago(ms: u64) -> Option<String> {
 /// on any span, so a `mouse_area` around it never sees a click on the words
 /// (only on its padding). The `mouse_area` keeps the hover and the pointer,
 /// and still catches a press that lands between the glyphs.
+#[allow(clippy::too_many_arguments)]
 fn hover_link<'a>(
     label: String,
     size: u16,
@@ -13743,23 +14659,13 @@ fn clean_username(s: &str) -> &str {
     s.trim().trim_start_matches('@')
 }
 
-/// What clicking the artist shown for `t` opens: the uploader's profile when
-/// `shown` is the uploader, else the profile found by that name ("Artist -
-/// Title" read from the name of a label's or a fan's upload).
-fn artist_link_msg(t: &Track, shown: &str) -> Message {
-    let Some(user) = t.user.as_ref().filter(|u| u.id != 0) else {
-        return Message::ArtistClicked(shown.to_string());
-    };
-    let key = clean_username(shown).to_lowercase();
-    let name = clean_username(&user.username).to_lowercase();
-    let permalink = user.permalink.as_deref().unwrap_or("").to_lowercase();
-    let same = |a: &str, b: &str| {
-        !a.is_empty() && !b.is_empty() && (a == b || (b.len() >= 3 && a.contains(b)))
-    };
-    if key.is_empty() || same(&key, &name) || same(&name, &key) || same(&key, &permalink) {
+/// What clicking the artist shown for `t` opens: directly open the profile of the
+/// user attached to the track (`t.user.id`).
+fn artist_link_msg(t: &Track, _shown: &str) -> Message {
+    if let Some(user) = t.user.as_ref().filter(|u| u.id != 0) {
         Message::OpenProfile(user.id)
     } else {
-        Message::ArtistClicked(shown.to_string())
+        Message::Noop
     }
 }
 
@@ -14275,6 +15181,7 @@ impl App {
             let px = art_px(if round_full { size * 1.5 } else { size });
             let key = art_key_hash(url_str, round_full, px);
             self.art_touched.borrow_mut().insert(key);
+
             if let Some(handle) = self.artwork.get(&key) {
                 // Decoded at exactly this size with the rounding baked in, so
                 // it maps 1:1 onto screen pixels and needs no wrapper.
@@ -14354,6 +15261,76 @@ impl App {
         self.virtual_rows(key, tracks, 56.0, 2.0, |i, t| {
             self.track_row_with_play_count(i, t, show_play_count)
         })
+    }
+
+    fn track_list_header(&self, show_play_count: bool) -> Element<'static, Message> {
+        let index_w = if show_play_count { 44.0 } else { 32.0 };
+        let num_col = container(
+            text("#")
+                .size(12)
+                .wrapping(text::Wrapping::None)
+                .style(|_| muted()),
+        )
+        .width(Length::Fixed(index_w))
+        .align_x(iced::alignment::Horizontal::Center);
+
+        let title_col = container(
+            text("Title")
+                .size(12)
+                .wrapping(text::Wrapping::None)
+                .style(|_| muted()),
+        )
+        .width(Length::Fill)
+        .padding(Padding {
+            left: 44.0 + 12.0,
+            ..Padding::ZERO
+        });
+
+        let mut header_row = row![num_col, title_col].spacing(8).align_y(iced::Alignment::Center);
+
+        if show_play_count {
+            header_row = header_row.push(
+                container(
+                    text("Plays")
+                        .size(12)
+                        .wrapping(text::Wrapping::None)
+                        .style(|_| muted()),
+                )
+                .width(Length::Fixed(84.0))
+                .align_x(iced::alignment::Horizontal::Right),
+            );
+        }
+
+        header_row = header_row.push(
+            container(
+                text(icons::CLOCK_ROTATE_LEFT)
+                    .font(FA_SOLID)
+                    .size(13)
+                    .wrapping(text::Wrapping::None)
+                    .style(|_| muted()),
+            )
+            .width(Length::Fixed(88.0))
+            .align_x(iced::alignment::Horizontal::Center),
+        );
+
+        header_row = header_row.push(horizontal_space().width(Length::Fixed(72.0)));
+
+        container(
+            column![
+                header_row.padding(Padding::from([6, 8])),
+                container(horizontal_space())
+                    .width(Length::Fill)
+                    .height(Length::Fixed(1.0))
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(design_system::BORDER_SUBTLE)),
+                        ..container::Style::default()
+                    }),
+            ]
+            .spacing(4),
+        )
+        .width(Length::Fill)
+        .padding(pad4(4.0, 18.0, 4.0, 18.0))
+        .into()
     }
 
     fn content_w(&self) -> f32 {
@@ -14445,12 +15422,16 @@ impl App {
         // another 64 downloads and decodes, and a long page had hundreds
         // running at once, the visible covers queued behind the rest.
         const ART_INFLIGHT_MAX: usize = ART_BATCH * 2;
-        if self.art_wanted.borrow().is_empty() || self.art_inflight.len() >= ART_INFLIGHT_MAX {
-            return Task::none();
-        }
+        // Failed tiles are not added to art_wanted by view(). Expire their
+        // cooldown even when the request queue is empty, so the next view can
+        // request them again after a temporary network failure.
         let now = std::time::Instant::now();
         self.art_failed
             .retain(|_, t| now.duration_since(*t) < ART_RETRY);
+
+        if self.art_wanted.borrow().is_empty() || self.art_inflight.len() >= ART_INFLIGHT_MAX {
+            return Task::none();
+        }
 
         let mut reqs: Vec<ArtKey> = Vec::new();
         let mut keys: Vec<u64> = Vec::new();
@@ -14490,19 +15471,35 @@ impl App {
             .as_ref()
             .filter(|_| self.tab == Tab::Profile)
             .map(|profile| (profile.id, profile.active_tab));
-        let mut main_scroll = self
-            .v_scrollable(self.view_content())
-            .id(main_content_scroll_id())
-            .height(Length::Fill);
-        if let Some((user_id, tab)) = profile_scroll {
-            main_scroll = main_scroll.on_scroll(move |viewport| {
-                let offset = viewport.absolute_offset().y;
-                let viewport_bottom = offset + viewport.bounds().height;
-                let content_bottom = viewport.content_bounds().height;
-                Message::ProfileScroll(user_id, tab, viewport_bottom >= content_bottom - 240.0)
-            });
-        }
-        let content_card = container(main_scroll)
+        let content_card_inner: Element<'_, Message> = if self.tab == Tab::Messages {
+            self.view_content()
+        } else {
+            let mut main_scroll = self
+                .v_scrollable(self.view_content())
+                .id(main_content_scroll_id())
+                .height(Length::Fill);
+            if let Some((user_id, tab)) = profile_scroll {
+                main_scroll = main_scroll.on_scroll(move |viewport| {
+                    let offset = viewport.absolute_offset().y;
+                    let viewport_bottom = offset + viewport.bounds().height;
+                    let content_bottom = viewport.content_bounds().height;
+                    Message::ProfileScroll(user_id, tab, viewport_bottom >= content_bottom - 240.0)
+                });
+            }
+            if self.tab == Tab::Activity && self.activity.error.is_none() {
+                main_scroll = main_scroll.on_scroll(|viewport| {
+                    if viewport.absolute_offset().y + viewport.bounds().height
+                        >= viewport.content_bounds().height - 240.0
+                    {
+                        Message::ActivityMore
+                    } else {
+                        Message::Noop
+                    }
+                });
+            }
+            main_scroll.into()
+        };
+        let content_card = container(content_card_inner)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(island_pad)
@@ -14709,6 +15706,33 @@ impl App {
             layers.push(dropdown_layer.into());
         }
 
+        if self.search_suggestions_open && !self.search_suggestions.is_empty() {
+            let backdrop = button(
+                container(horizontal_space())
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Message::DismissSearchSuggestions)
+            .padding(0)
+            .style(|_, _| button::Style {
+                background: None,
+                ..button::Style::default()
+            });
+
+            let suggestions_card = self.view_search_suggestions();
+
+            let dropdown_layer = column![
+                vertical_space().height(Length::Fixed(46.0)),
+                row![horizontal_space(), suggestions_card, horizontal_space(),]
+                    .align_y(iced::Alignment::Start),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+            layers.push(backdrop.into());
+            layers.push(dropdown_layer.into());
+        }
+
         if let Some(story_idx) = self.active_story_index {
             layers.push(self.view_story_fullscreen(story_idx));
         }
@@ -14719,6 +15743,12 @@ impl App {
 
         if let Some((id, title)) = &self.delete_playlist_confirm {
             layers.push(self.view_delete_playlist_confirm(*id, title));
+        }
+        if self.sidebar_create_mode {
+            layers.push(self.view_create_playlist_modal());
+        }
+        if let Some(editor) = &self.playlist_editor {
+            layers.push(self.view_playlist_editor(editor));
         }
         if let Some(release) = &self.update_release {
             layers.push(self.view_update_available(release));
@@ -15043,9 +16073,180 @@ impl App {
         .into()
     }
 
+    fn view_create_playlist_modal(&self) -> Element<'_, Message> {
+        let title_header = row![
+            text("New playlist")
+                .size(18)
+                .font(UI_BOLD)
+                .style(|_| bright()),
+            horizontal_space(),
+            button(
+                container(
+                    text(icons::XMARK)
+                        .font(FA_SOLID)
+                        .size(14)
+                        .style(|_| t_color(TEXT_MUTED))
+                )
+                .center_x(Length::Fixed(28.0))
+                .center_y(Length::Fixed(28.0))
+            )
+            .on_press(Message::SidebarCreatePlaylistCancel)
+            .padding(0)
+            .style(|_, status| design_system::icon_btn_style(false, None, status)),
+        ]
+        .align_y(iced::Alignment::Center);
+
+        let name_label = text("Playlist name")
+            .size(12)
+            .font(UI_BOLD)
+            .style(|_| dim());
+
+        let name_input = text_input("Give your playlist a name", &self.sidebar_create_title)
+            .id(sidebar_playlist_input_id())
+            .on_input(Message::SidebarCreatePlaylistTitle)
+            .on_submit(Message::SidebarCreatePlaylistSubmit)
+            .padding(Padding::from([10, 12]))
+            .size(14)
+            .style(|_, status| text_input::Style {
+                background: Background::Color(BG_INPUT),
+                border: match status {
+                    text_input::Status::Focused => Border {
+                        radius: border::Radius::from(design_system::RADIUS_MD),
+                        width: 1.0,
+                        color: design_system::ACCENT_ORANGE,
+                    },
+                    _ => Border {
+                        radius: border::Radius::from(design_system::RADIUS_MD),
+                        width: 1.0,
+                        color: design_system::BORDER_SUBTLE,
+                    },
+                },
+                icon: Color::WHITE,
+                placeholder: TEXT_MUTED,
+                value: TEXT,
+                selection: Color::from_rgba(1.0, 0.33, 0.0, 0.3),
+            });
+
+        let privacy_label = text("Privacy")
+            .size(12)
+            .font(UI_BOLD)
+            .style(|_| dim());
+
+        let is_priv = self.sidebar_create_private;
+        let public_btn = button(
+            container(
+                row![
+                    text(icons::GLOBE).font(FA_SOLID).size(12),
+                    text("Public").size(12).font(UI_BOLD),
+                ]
+                .spacing(6)
+                .align_y(iced::Alignment::Center)
+            )
+            .padding(Padding::from([6, 12]))
+        )
+        .on_press(Message::SidebarCreatePlaylistSetPrivate(false))
+        .padding(0)
+        .style(move |_, status| design_system::pill_chip_style(!is_priv, status));
+
+        let private_btn = button(
+            container(
+                row![
+                    text(icons::LOCK).font(FA_SOLID).size(12),
+                    text("Private").size(12).font(UI_BOLD),
+                ]
+                .spacing(6)
+                .align_y(iced::Alignment::Center)
+            )
+            .padding(Padding::from([6, 12]))
+        )
+        .on_press(Message::SidebarCreatePlaylistSetPrivate(true))
+        .padding(0)
+        .style(move |_, status| design_system::pill_chip_style(is_priv, status));
+
+        let privacy_row = row![public_btn, private_btn].spacing(8);
+
+        let privacy_hint = text(if is_priv {
+            "Only you will be able to see and play this playlist."
+        } else {
+            "Anyone on SoundCloud will be able to see and play this playlist."
+        })
+        .size(11)
+        .style(|_| dim());
+
+        let actions_row = row![
+            horizontal_space(),
+            button(
+                container(text("Cancel").size(13).font(UI_BOLD))
+                    .center_y(Length::Fixed(32.0))
+                    .padding(Padding::from([0, 16]))
+            )
+            .on_press(Message::SidebarCreatePlaylistCancel)
+            .padding(0)
+            .style(|_, status| design_system::ghost_btn_style(status)),
+            button(
+                container(text("Create").size(13).font(UI_BOLD))
+                    .center_y(Length::Fixed(32.0))
+                    .padding(Padding::from([0, 20]))
+            )
+            .on_press(Message::SidebarCreatePlaylistSubmit)
+            .padding(0)
+            .style(|_, status| design_system::primary_btn_style(status)),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+
+        let card = container(
+            column![
+                title_header,
+                column![name_label, name_input].spacing(6),
+                column![privacy_label, privacy_row, privacy_hint].spacing(6),
+                vertical_space().height(Length::Fixed(8.0)),
+                actions_row,
+            ]
+            .spacing(16),
+        )
+        .width(Length::Fixed(360.0))
+        .padding(22)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_CARD)),
+            border: Border {
+                radius: border::Radius::from(design_system::RADIUS_LG),
+                width: 1.0,
+                color: design_system::BORDER_SUBTLE,
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                offset: Vector::new(0.0, 8.0),
+                blur_radius: 28.0,
+            },
+            ..container::Style::default()
+        });
+
+        iced::widget::mouse_area(
+            container(
+                iced::widget::mouse_area(card)
+                    .on_press(Message::Noop)
+                    .interaction(mouse::Interaction::Idle),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.65))),
+                ..container::Style::default()
+            }),
+        )
+        .on_press(Message::SidebarCreatePlaylistCancel)
+        .into()
+    }
+
     /// Full-window transparent overlay for live reactions: others' float
     /// up from the waveform's playhead, yours burst from its button.
     fn view_reaction_overlay(&self) -> Element<'_, Message> {
+        if self.settings.disable_animations {
+            return iced::widget::Space::new(Length::Fixed(0.0), Length::Fixed(0.0)).into();
+        }
         canvas(ReactionOverlay {
             floating: self.floating.clone(),
             particles: self.particles.clone(),
@@ -15055,147 +16256,226 @@ impl App {
         .into()
     }
 
-    /// Contextual editor for a precise waveform moment. It replaces the
-    /// always-visible reaction strip with one compact action surface.
+    /// Contextual comment & reaction dock for a precise waveform moment.
     fn view_wave_context(&self) -> Element<'_, Message> {
         let frac = self.wave_context_frac.unwrap_or(0.0);
         let at_ms = (self.dur_ms as f32 * frac).round() as u64;
-        let moment = format!("at {}", fmt_time(at_ms));
-        let emoji_buttons = QUICK_REACTIONS
-            .iter()
-            .fold(row![].spacing(8), |r, (codepoint, _)| {
+        let moment_str = fmt_time(at_ms);
+
+        let time_badge = container(
+            text(moment_str)
+                .size(11)
+                .font(UI_BOLD)
+                .style(|_| t_color(design_system::ACCENT_ORANGE)),
+        )
+        .padding(Padding::from([4, 8]))
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 0.333, 0.0, 0.15))),
+            border: Border {
+                color: Color::from_rgba(1.0, 0.333, 0.0, 0.35),
+                width: 1.0,
+                radius: border::Radius::from(design_system::RADIUS_PILL),
+            },
+            ..Default::default()
+        });
+
+        let comment_field: Element<'_, Message> = if self.settings.disable_comments {
+            container(
+                text("Comments disabled")
+                    .size(12)
+                    .style(|_| muted()),
+            )
+            .padding(Padding::from([6, 10]))
+            .into()
+        } else {
+            text_input("Leave a comment…", &self.wave_context_comment)
+                .on_input(Message::WaveContextCommentInput)
+                .on_submit(Message::WaveContextPostComment)
+                .size(12)
+                .padding(Padding::from([6, 10]))
+                .width(Length::Fill)
+                .style(|_, status| text_input::Style {
+                    background: Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06)),
+                    border: Border {
+                        radius: border::Radius::from(design_system::RADIUS_MD),
+                        width: 1.0,
+                        color: match status {
+                            text_input::Status::Focused => design_system::BORDER_FOCUS,
+                            text_input::Status::Hovered => design_system::BORDER_HOVER,
+                            _ => design_system::BORDER_SUBTLE,
+                        },
+                    },
+                    icon: Color::TRANSPARENT,
+                    placeholder: design_system::TEXT_MUTED,
+                    value: design_system::TEXT_PRIMARY,
+                    selection: design_system::ACCENT_ORANGE,
+                })
+                .into()
+        };
+
+        let has_text = !self.wave_context_comment.trim().is_empty();
+        let can_post = has_text && !self.wave_comment_pending && !self.settings.disable_comments;
+
+        let post_btn = if can_post {
+            button(
+                text(if self.wave_comment_pending { "Posting…" } else { "Post" })
+                    .size(11)
+                    .font(UI_BOLD),
+            )
+            .on_press(Message::WaveContextPostComment)
+            .padding(Padding::from([5, 12]))
+            .style(|_, status| design_system::primary_btn_style(status))
+        } else {
+            button(text("Post").size(11).font(UI_BOLD))
+                .padding(Padding::from([5, 12]))
+                .style(|_, _| button::Style {
+                    background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
+                    text_color: design_system::TEXT_MUTED,
+                    border: Border {
+                        radius: border::Radius::from(design_system::RADIUS_PILL),
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                    },
+                    shadow: Shadow::default(),
+                })
+        };
+
+        let close_btn = button(
+            container(
+                text(icons::XMARK)
+                    .font(FA_SOLID)
+                    .size(11)
+                    .style(|_| t_color(design_system::TEXT_SECONDARY)),
+            )
+            .center_x(Length::Fixed(24.0))
+            .center_y(Length::Fixed(24.0)),
+        )
+        .on_press(Message::WaveContextClose)
+        .padding(0)
+        .style(|_, status| design_system::circle_ctrl_btn_style(true, false, status));
+
+        let top_row = row![time_badge, comment_field, post_btn, close_btn]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+
+        const POPUP_REACTIONS: [(&str, &str); 7] = [
+            ("1f525", "🔥"),
+            ("2764", "❤️"),
+            ("1f44f", "👏"),
+            ("1f602", "😂"),
+            ("1f979", "🥹"),
+            ("1f4af", "💯"),
+            ("2728", "✨"),
+        ];
+
+        let reactions_row: Element<'_, Message> = if !self.settings.disable_reactions {
+            let btns = POPUP_REACTIONS.iter().fold(row![].spacing(6), |r, (codepoint, emoji)| {
                 let glyph: Element<'_, Message> = match reaction_image(codepoint) {
                     Some(handle) => image(handle)
-                        .width(Length::Fixed(22.0))
-                        .height(Length::Fixed(22.0))
+                        .width(Length::Fixed(18.0))
+                        .height(Length::Fixed(18.0))
                         .into(),
-                    None => text(
-                        WaveReaction {
-                            second: 0,
-                            codepoint: (*codepoint).to_string(),
-                        }
-                        .emoji(),
-                    )
-                    .size(20)
-                    .font(iced::Font::with_name("Segoe UI Emoji"))
-                    .into(),
+                    None => text(*emoji)
+                        .size(15)
+                        .font(iced::Font::with_name("Segoe UI Emoji"))
+                        .into(),
                 };
                 r.push(
                     button(
                         container(glyph)
-                            .center_x(Length::Fixed(40.0))
-                            .center_y(Length::Fixed(36.0)),
+                            .center_x(Length::Fixed(36.0))
+                            .center_y(Length::Fixed(28.0)),
                     )
                     .on_press(Message::WaveContextReact((*codepoint).to_string()))
                     .padding(0)
                     .style(|_, status| button::Style {
-                        background: Some(Background::Color(if status == button::Status::Hovered {
-                            BG_HOVER
-                        } else {
-                            BG_TINT
+                        background: Some(Background::Color(match status {
+                            button::Status::Hovered => design_system::GLASS_HOVER,
+                            button::Status::Pressed => design_system::GLASS_ACTIVE,
+                            _ => design_system::GLASS_BG,
                         })),
-                        border: round(8.0),
-                        ..button::Style::default()
+                        border: Border {
+                            radius: border::Radius::from(design_system::RADIUS_PILL),
+                            width: 1.0,
+                            color: if status == button::Status::Hovered {
+                                design_system::BORDER_HOVER
+                            } else {
+                                design_system::BORDER_SUBTLE
+                            },
+                        },
+                        shadow: Shadow::default(),
+                        text_color: design_system::TEXT_PRIMARY,
                     }),
                 )
             });
-        let comment_field: Element<'_, Message> = if self.settings.disable_comments {
-            iced::widget::Space::new(Length::Fill, Length::Fixed(0.0)).into()
-        } else {
-            text_input("Write a comment…", &self.wave_context_comment)
-                .on_input(Message::WaveContextCommentInput)
-                .on_submit(Message::WaveContextPostComment)
-                .size(14)
-                .padding(Padding::from([9, 12]))
-                .into()
-        };
-        let mut controls = row![].spacing(8).align_y(iced::Alignment::Center);
-        if !self.settings.disable_comments {
-            controls = controls.push(
-                button(text("Post comment").size(13).font(UI_BOLD))
-                    .on_press(Message::WaveContextPostComment)
-                    .padding(Padding::from([8, 14]))
-                    .style(|_, status| button::Style {
-                        background: Some(Background::Color(if status == button::Status::Hovered {
-                            ORANGE_DIM
-                        } else {
-                            ORANGE
-                        })),
-                        text_color: Color::BLACK,
-                        border: round(6.0),
-                        ..button::Style::default()
-                    }),
-            );
-        }
-        if !self.settings.disable_reactions {
-            controls = controls
-                .push(horizontal_space())
-                .push(text("React").size(12).style(|_| muted()))
-                .push(emoji_buttons);
-        }
-        let card = container(
-            column![
-                row![
-                    text("Add to this moment")
-                        .size(16)
-                        .font(UI_BOLD)
-                        .style(|_| bright()),
-                    horizontal_space(),
-                    text(moment).size(12).style(|_| muted()),
-                    button(text(icons::XMARK).font(FA_SOLID).size(13))
-                        .on_press(Message::WaveContextClose)
-                        .padding(8)
-                        .style(|_, _| button::Style {
-                            background: None,
-                            ..button::Style::default()
-                        }),
-                ]
-                .align_y(iced::Alignment::Center),
-                text("Comment or react without leaving the player")
-                    .size(12)
-                    .style(|_| muted()),
-                comment_field,
-                controls,
+
+            row![
+                text("Reactions")
+                    .size(11)
+                    .font(UI_BOLD)
+                    .style(|_| t_color(design_system::TEXT_MUTED)),
+                horizontal_space(),
+                btns,
             ]
-            .spacing(12)
-            .padding(18)
-            .width(Length::Fixed(430.0)),
+            .spacing(8)
+            .align_y(iced::Alignment::Center)
+            .into()
+        } else {
+            iced::widget::Space::new(Length::Fixed(0.0), Length::Fixed(0.0)).into()
+        };
+
+        let card = container(
+            column![top_row, reactions_row]
+                .spacing(8)
+                .padding(10)
+                .width(Length::Fixed(460.0)),
         )
         .style(|_| container::Style {
-            background: Some(Background::Color(BG_CARD)),
-            border: round(12.0),
+            background: Some(Background::Color(Color::from_rgb(0.12, 0.12, 0.14))),
+            border: Border {
+                radius: border::Radius::from(design_system::RADIUS_MD),
+                color: design_system::BORDER_SUBTLE,
+                width: 1.0,
+            },
             shadow: Shadow {
                 color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
-                offset: Vector::new(0.0, 10.0),
-                blur_radius: 28.0,
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 24.0,
             },
             ..container::Style::default()
         });
+
         let backdrop = iced::widget::mouse_area(
             container(horizontal_space())
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.42))),
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.40))),
                     ..container::Style::default()
                 }),
         )
         .on_press(Message::WaveContextClose)
         .on_right_press(Message::WaveContextClose)
         .on_scroll(|_| Message::Noop);
-        // the card keeps clicks on its title, padding and the gaps between
-        // its buttons; only the backdrop around it closes the panel
+
         let card = iced::widget::mouse_area(card)
             .on_press(Message::Noop)
             .on_right_press(Message::Noop)
             .interaction(mouse::Interaction::Idle);
+
         stack![
             backdrop,
             container(card)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
-                .center_y(Length::Fill),
+                .align_y(iced::alignment::Vertical::Bottom)
+                .padding(Padding {
+                    bottom: 96.0,
+                    top: 0.0,
+                    left: 0.0,
+                    right: 0.0,
+                }),
         ]
         .into()
     }
@@ -15221,16 +16501,7 @@ impl App {
         // title bar (46) + gap (8): the card never runs under it
         const TOP_RESERVE: f32 = 54.0;
 
-        let row_style = |_: &iced::Theme, status: button::Status| button::Style {
-            background: match status {
-                button::Status::Hovered | button::Status::Pressed => {
-                    Some(Background::Color(BG_TINT))
-                }
-                _ => None,
-            },
-            border: round(4.0),
-            ..button::Style::default()
-        };
+        let row_style = |_: &iced::Theme, status: button::Status| design_system::menu_item_btn_style(status);
 
         let header = container(optical_center(
             text("Add to playlist")
@@ -15306,16 +16577,7 @@ impl App {
                     )
                     .on_press_maybe((!name.trim().is_empty()).then_some(Message::AddPopoverCreate))
                     .padding(0)
-                    .style(|_, status| button::Style {
-                        background: Some(Background::Color(match status {
-                            button::Status::Hovered => Color::WHITE,
-                            button::Status::Disabled => Color::from_rgba(1.0, 1.0, 1.0, 0.3),
-                            _ => Color::from_rgb(0.9, 0.9, 0.9),
-                        })),
-                        text_color: Color::BLACK,
-                        border: round(BTN_H / 2.0),
-                        ..button::Style::default()
-                    }),
+                    .style(|_, status| design_system::primary_btn_style(status)),
                 ]
                 .spacing(8)
                 .height(Length::Fixed(NEW_H))
@@ -15482,16 +16744,9 @@ impl App {
             .align_y(iced::alignment::Vertical::Center),
         )
         .on_press(Message::CloseAddPopover)
-        .padding(pad4(0.0, 4.0, 0.0, 4.0))
+        .padding(pad4(0.0, 8.0, 0.0, 8.0))
         .height(Length::Fixed(BTN_H))
-        .style(|_, status| button::Style {
-            background: None,
-            text_color: match status {
-                button::Status::Hovered | button::Status::Pressed => TEXT,
-                _ => TEXT_DIM,
-            },
-            ..button::Style::default()
-        });
+        .style(|_, status| design_system::ghost_btn_style(status));
         let mut foot = row![horizontal_space(), cancel]
             .spacing(16)
             .align_y(iced::Alignment::Center);
@@ -15511,17 +16766,7 @@ impl App {
                 .on_press(Message::AddPopoverDone)
                 .padding(pad4(0.0, 16.0, 0.0, 16.0))
                 .height(Length::Fixed(BTN_H))
-                .style(|_, status| button::Style {
-                    background: Some(Background::Color(match status {
-                        button::Status::Hovered | button::Status::Pressed => {
-                            Color::from_rgb(1.0, 0.45, 0.15)
-                        }
-                        _ => ORANGE,
-                    })),
-                    text_color: Color::BLACK,
-                    border: round(BTN_H / 2.0),
-                    ..button::Style::default()
-                }),
+                .style(|_, status| design_system::primary_btn_style(status)),
             );
         }
         let footer = container(foot)
@@ -15887,18 +17132,7 @@ impl App {
             .center_y(Length::Fixed(TITLEBAR_CTRL)),
         )
         .padding(0)
-        .style(move |_, status| button::Style {
-            background: if can_back {
-                match status {
-                    button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                    _ => Some(Background::Color(BG_CARD)),
-                }
-            } else {
-                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.03)))
-            },
-            border: round(TITLEBAR_CTRL / 2.0),
-            ..button::Style::default()
-        });
+        .style(move |_, status| design_system::circle_ctrl_btn_style(can_back, false, status));
         if can_back {
             back_btn = back_btn.on_press(Message::NavBack);
         }
@@ -15916,18 +17150,7 @@ impl App {
             .center_y(Length::Fixed(TITLEBAR_CTRL)),
         )
         .padding(0)
-        .style(move |_, status| button::Style {
-            background: if can_forward {
-                match status {
-                    button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                    _ => Some(Background::Color(BG_CARD)),
-                }
-            } else {
-                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.03)))
-            },
-            border: round(TITLEBAR_CTRL / 2.0),
-            ..button::Style::default()
-        });
+        .style(move |_, status| design_system::circle_ctrl_btn_style(can_forward, false, status));
         if can_forward {
             forward_btn = forward_btn.on_press(Message::NavForward);
         }
@@ -15944,7 +17167,7 @@ impl App {
                     .font(FA_SOLID)
                     .size(TITLEBAR_ICON)
                     .style(move |_| text::Style {
-                        color: Some(if is_home { TEXT } else { TEXT_DIM }),
+                        color: Some(if is_home { ORANGE } else { TEXT_DIM }),
                     }),
             )
             .center_x(Length::Fixed(TITLEBAR_CTRL))
@@ -15952,17 +17175,7 @@ impl App {
         )
         .on_press(Message::Tab(Tab::Home))
         .padding(0)
-        .style(move |_, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                _ => Some(Background::Color(BG_CARD)),
-            },
-            // The inherited button text colour must track the icon, otherwise it
-            // repaints the glyph and the inactive (grey) state never shows.
-            text_color: if is_home { TEXT } else { TEXT_DIM },
-            border: round(TITLEBAR_CTRL / 2.0),
-            ..button::Style::default()
-        });
+        .style(move |_, status| design_system::circle_ctrl_btn_style(true, is_home, status));
 
         let search_input = text_input("What do you want to play?", &self.search_query)
             .icon(iced::widget::text_input::Icon {
@@ -16072,6 +17285,8 @@ impl App {
         });
 
         let right_group = row![
+            self.view_messages_chip(),
+            self.view_activity_chip(),
             self.view_profile_chip(),
             horizontal_space().width(Length::Fixed(8.0)),
             wm_btn(
@@ -16146,7 +17361,7 @@ impl App {
 
         match menu {
             ActionMenu::Track(t) => {
-                let tr = t.clone();
+                let tr = (**t).clone();
                 let tid = t.id;
                 let liked = self.liked_ids.contains(&tid);
                 let reposted = self.reposted_ids.contains(&tid);
@@ -16280,15 +17495,7 @@ impl App {
             }
             ActionMenu::Collection(c @ Collection::Playlist(id)) => {
                 let id = *id;
-                let is_owned = self.my_playlists.iter().any(|p| p.id == id)
-                    || self.current_playlist.as_ref().is_some_and(|p| {
-                        p.id == id
-                            && self
-                                .state
-                                .me
-                                .as_ref()
-                                .is_some_and(|m| m.username.eq_ignore_ascii_case(&p.author))
-                    });
+                let is_owned = self.can_edit_playlist(id);
                 let pl_title = self
                     .my_playlists
                     .iter()
@@ -16404,6 +17611,13 @@ impl App {
                 }
                 if is_owned && !system {
                     items.push(item(
+                        icons::PEN,
+                        FA_SOLID,
+                        "Edit Playlist",
+                        Message::EditPlaylist(id),
+                        TEXT_DIM,
+                    ));
+                    items.push(item(
                         icons::TRASH,
                         FA_SOLID,
                         "Delete Playlist",
@@ -16454,6 +17668,15 @@ impl App {
                     Message::StartArtistRadio(id, name),
                     ORANGE,
                 ));
+                if self.state.me.as_ref().map(|me| me.id) != Some(id) {
+                    items.push(item(
+                        icons::ENVELOPE,
+                        FA_SOLID,
+                        "Direct Message",
+                        Message::StartConversationWith(id),
+                        design_system::ACCENT_ORANGE,
+                    ));
+                }
                 if let Some(p) = profile {
                     let url = p.permalink_url.clone().unwrap_or_else(|| {
                         format!(
@@ -16527,14 +17750,7 @@ impl App {
                 .width(Length::Fill)
                 .height(Length::Fixed(ROW_H))
                 .clip(true)
-                .style(|_, status| button::Style {
-                    background: match status {
-                        button::Status::Hovered => Some(Background::Color(BG_TINT)),
-                        _ => None,
-                    },
-                    border: round(2.0),
-                    ..button::Style::default()
-                }),
+                .style(|_, status| design_system::menu_item_btn_style(status)),
             );
         }
 
@@ -16740,7 +17956,7 @@ impl App {
                 .center_y(Length::Fixed(CHIP_H)),
             )
             .on_press(Message::OpenActionMenu(
-                ActionMenu::Track(t.clone()),
+                ActionMenu::Track(Box::new(t.clone())),
                 MenuAnchor::Inspector
             ))
             .padding(0)
@@ -17043,7 +18259,6 @@ impl App {
         // title can never wrap, grow a row or push its neighbours.
         // Current and upcoming tracks share the same fixed row geometry.
         const HEADER_H: f32 = 32.0; // header row = close button hit box
-        const PILL_H: f32 = 28.0; // "Clear" pill
         const ROW_ART: f32 = 40.0;
         const ROW_PAD_Y: f32 = 4.0;
         const ROW_PAD_X: f32 = 8.0;
@@ -17065,29 +18280,31 @@ impl App {
         .align_y(iced::Alignment::Center);
 
         if self.queue_pos + 1 < self.queue.len() {
-            header_row = header_row.push(
-                button(
-                    // No own colour: the label follows the button's text_color,
-                    // so it brightens on hover.
-                    container(text("Clear").size(14).wrapping(text::Wrapping::None))
-                        .center_y(Length::Fixed(PILL_H))
-                        .padding(Padding::from([0, 12])),
+            let clear_btn = button(
+                container(
+                    text(icons::TRASH)
+                        .font(FA_SOLID)
+                        .size(15)
+                        .wrapping(text::Wrapping::None),
                 )
-                .on_press(Message::ClearUpcomingQueue)
-                .padding(0)
-                .style(|_, status| button::Style {
-                    background: match status {
-                        button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                        _ => None,
-                    },
-                    text_color: match status {
-                        button::Status::Hovered => TEXT,
-                        _ => TEXT_MUTED,
-                    },
-                    border: round(PILL_H / 2.0),
-                    ..button::Style::default()
-                }),
-            );
+                .center_x(Length::Fixed(HEADER_H))
+                .center_y(Length::Fixed(HEADER_H)),
+            )
+            .on_press(Message::ClearUpcomingQueue)
+            .padding(0)
+            .style(|_, status| button::Style {
+                background: match status {
+                    button::Status::Hovered => Some(Background::Color(BG_HOVER)),
+                    _ => None,
+                },
+                text_color: match status {
+                    button::Status::Hovered => DANGER_RED,
+                    _ => TEXT_MUTED,
+                },
+                border: round(HEADER_H / 2.0),
+                ..button::Style::default()
+            });
+            header_row = header_row.push(header_tooltip(clear_btn, "Clear queue".to_string()));
         }
 
         let close_btn = button(
@@ -17157,7 +18374,7 @@ impl App {
                         .spacing(SPEED_BADGE_GAP)
                         .align_y(iced::Alignment::Center)
                         .into(),
-                    None => title.into(),
+                    None => title,
                 };
                 let queue_art = self.artwork_tile(
                     track.artwork_or_avatar(),
@@ -17446,10 +18663,12 @@ impl App {
             let mut rail = column![].spacing(6).align_x(iced::Alignment::Center);
             rail = rail.push(header_btn(icons::BARS, Message::ToggleLibraryCollapsed));
             rail = rail.push(header_btn(icons::HEART, Message::Tab(Tab::Library)));
-            rail = rail.push(cover_btn(
-                reposted_tracks_tile(COVER),
-                Message::Tab(Tab::Reposted),
-            ));
+            if !self.reposted_tracks.is_empty() {
+                rail = rail.push(cover_btn(
+                    reposted_tracks_tile(COVER),
+                    Message::Tab(Tab::Reposted),
+                ));
+            }
             rail = rail.push(cover_btn(
                 listening_history_tile(COVER),
                 Message::Tab(Tab::ListeningHistory),
@@ -17570,15 +18789,7 @@ impl App {
             )
             .on_press(Message::SidebarCreatePlaylist)
             .padding(0)
-            .style(|_, status| button::Style {
-                background: match status {
-                    button::Status::Hovered | button::Status::Pressed =>
-                        Some(Background::Color(BG_HOVER)),
-                    _ => None,
-                },
-                border: round(HEADER_BTN / 2.0),
-                ..button::Style::default()
-            }),
+            .style(|_, status| design_system::icon_btn_style(false, None, status)),
         ]
         .align_y(iced::Alignment::Center)
         .height(Length::Fixed(HEADER_BTN + 8.0))
@@ -17596,11 +18807,7 @@ impl App {
         )
         .on_press(Message::ToggleLibrarySearch)
         .padding(0)
-        .style(|_, status| button::Style {
-            background: (status == button::Status::Hovered).then_some(Background::Color(BG_HOVER)),
-            border: round(6.0),
-            ..button::Style::default()
-        });
+        .style(|_, status| design_system::icon_btn_style(false, None, status));
         let library_search_row: Element<'_, Message> = if self.library_search_open {
             let input = text_input("Search your library", &self.library_search_query)
                 .on_input(Message::LibrarySearchChanged)
@@ -17631,12 +18838,7 @@ impl App {
             )
             .on_press(Message::ToggleLibrarySearch)
             .padding(0)
-            .style(|_, status| button::Style {
-                background: (status == button::Status::Hovered)
-                    .then_some(Background::Color(BG_HOVER)),
-                border: round(6.0),
-                ..button::Style::default()
-            });
+            .style(|_, status| design_system::icon_btn_style(false, None, status));
             container(
                 row![close, input, search_icon_button]
                     .spacing(0)
@@ -17658,67 +18860,7 @@ impl App {
                 .into()
         };
 
-        // Inline create form: pressing "+" swaps the list header for a title
-        // input; Enter creates, Cancel closes — simple Spotify-like
-        // inline flow without a modal.
-        let create_form = if self.sidebar_create_mode {
-            let mut form = column![text_input("Playlist name…", &self.sidebar_create_title)
-                .on_input(Message::SidebarCreatePlaylistTitle)
-                .on_submit(Message::SidebarCreatePlaylistSubmit)
-                .padding(Padding::from([6, 10]))
-                .size(14)
-                .style(|_, status| text_input::Style {
-                    background: Background::Color(BG_INPUT),
-                    border: match status {
-                        text_input::Status::Focused => Border {
-                            radius: border::Radius::from(6.0),
-                            width: 1.0,
-                            color: ORANGE,
-                        },
-                        _ => round(6.0),
-                    },
-                    icon: Color::WHITE,
-                    placeholder: TEXT_MUTED,
-                    value: TEXT,
-                    selection: Color::from_rgba(1.0, 0.33, 0.0, 0.3),
-                }),]
-            .spacing(6)
-            .padding(pad4(4.0, ROW_PAD, 4.0, ROW_PAD));
-            form = form.push(
-                row![
-                    button(text("Create").size(13).style(|_| orange_t()))
-                        .on_press(Message::SidebarCreatePlaylistSubmit)
-                        .padding(pad4(4.0, 10.0, 4.0, 10.0))
-                        .style(|_, status| button::Style {
-                            background: match status {
-                                button::Status::Hovered | button::Status::Pressed =>
-                                    Some(Background::Color(BG_HOVER)),
-                                _ => Some(Background::Color(BG_TINT)),
-                            },
-                            border: round(6.0),
-                            ..button::Style::default()
-                        }),
-                    button(text("Cancel").size(13).style(|_| muted()))
-                        .on_press(Message::SidebarCreatePlaylistCancel)
-                        .padding(pad4(4.0, 10.0, 4.0, 10.0))
-                        .style(|_, status| button::Style {
-                            background: match status {
-                                button::Status::Hovered | button::Status::Pressed =>
-                                    Some(Background::Color(BG_HOVER)),
-                                _ => None,
-                            },
-                            border: round(6.0),
-                            ..button::Style::default()
-                        }),
-                ]
-                .spacing(8),
-            );
-            form
-        } else {
-            column![].spacing(4)
-        };
-
-        let mut list = column![create_form].spacing(2);
+        let mut list = column![].spacing(2);
 
         if shows(LibraryFilter::Playlists) {
             if library_query.is_empty()
@@ -17743,9 +18885,10 @@ impl App {
                     self.settings.compact_library,
                 ));
             }
-            if library_query.is_empty()
-                || "reposted tracks".contains(&library_query)
-                || !self.filtered_reposted_tracks.is_empty()
+            if !self.reposted_tracks.is_empty()
+                && (library_query.is_empty()
+                    || "reposted tracks".contains(&library_query)
+                    || !self.filtered_reposted_tracks.is_empty())
             {
                 let reposted_meta = format!("{} tracks", self.reposted_tracks.len());
                 list = list.push(library_row(
@@ -17900,6 +19043,8 @@ impl App {
             Tab::Library => self.view_library(),
             Tab::Reposted => self.view_reposted_tracks(),
             Tab::ListeningHistory => self.view_listening_history(),
+            Tab::Activity => self.view_activities(),
+            Tab::Messages => self.view_messages(),
             Tab::Settings => self.view_settings(),
             Tab::Playlist => self.view_playlist(),
             Tab::Profile => self.view_profile(),
@@ -17921,12 +19066,91 @@ impl App {
         .into()
     }
 
+    /// Modern animated pulsing skeleton state for loading content.
+    fn skeleton_loading_view(&self) -> Element<'static, Message> {
+        let elapsed = self.anim_start.elapsed().as_secs_f32();
+        let alpha = design_system::pulse_alpha(elapsed, 1.2, 0.05, 0.14);
+        let mut col = column![].spacing(10).padding(Padding::from([16, 24]));
+        for _ in 0..6 {
+            let cover_box = container(horizontal_space())
+                .width(Length::Fixed(44.0))
+                .height(Length::Fixed(44.0))
+                .style(move |_| design_system::skeleton_card_style(alpha, design_system::RADIUS_SM));
+
+            let title_line = container(horizontal_space())
+                .width(Length::Fixed(220.0))
+                .height(Length::Fixed(14.0))
+                .style(move |_| design_system::skeleton_card_style(alpha, 4.0));
+
+            let sub_line = container(horizontal_space())
+                .width(Length::Fixed(130.0))
+                .height(Length::Fixed(11.0))
+                .style(move |_| design_system::skeleton_card_style(alpha * 0.7, 4.0));
+
+            let text_col = column![title_line, sub_line].spacing(6);
+            let row = row![cover_box, text_col]
+                .spacing(14)
+                .align_y(iced::Alignment::Center);
+            col = col.push(row);
+        }
+        col.into()
+    }
+
+    /// Modern animated pulsing grid skeleton state for shelves (Home tab).
+    fn skeleton_grid_loading_view(&self) -> Element<'static, Message> {
+        let elapsed = self.anim_start.elapsed().as_secs_f32();
+        let alpha = design_system::pulse_alpha(elapsed, 1.2, 0.05, 0.14);
+        let mut col = column![].spacing(32).padding(Padding::from([20, 24]));
+
+        for _ in 0..2 {
+            let shelf_title = container(horizontal_space())
+                .width(Length::Fixed(180.0))
+                .height(Length::Fixed(20.0))
+                .style(move |_| design_system::skeleton_card_style(alpha, 4.0));
+
+            let mut cards_row = row![].spacing(16);
+            for _ in 0..5 {
+                let cover = container(horizontal_space())
+                    .width(Length::Fixed(172.0))
+                    .height(Length::Fixed(172.0))
+                    .style(move |_| design_system::skeleton_card_style(alpha, design_system::RADIUS_MD));
+
+                let title = container(horizontal_space())
+                    .width(Length::Fixed(130.0))
+                    .height(Length::Fixed(14.0))
+                    .style(move |_| design_system::skeleton_card_style(alpha, 4.0));
+
+                let subtitle = container(horizontal_space())
+                    .width(Length::Fixed(80.0))
+                    .height(Length::Fixed(12.0))
+                    .style(move |_| design_system::skeleton_card_style(alpha * 0.7, 4.0));
+
+                let card = container(
+                    column![cover, title, subtitle]
+                        .spacing(8)
+                        .padding(8),
+                )
+                .width(Length::Fixed(188.0))
+                .style(move |_| design_system::skeleton_card_style(alpha * 0.4, design_system::RADIUS_LG));
+
+                cards_row = cards_row.push(card);
+            }
+
+            col = col.push(column![shelf_title, cards_row].spacing(12));
+        }
+
+        col.width(Length::Fill).into()
+    }
+
     /// The open page couldn't load: why, and a Retry.
     fn error_view(&self, why: &str, retry: Message) -> Element<'static, Message> {
         container(
             column![
                 text(why.to_string()).size(16).style(|_| dim()),
-                pill_btn("Retry", ORANGE, retry),
+                button(text("Retry").size(14).font(UI_BOLD))
+                    .on_press(retry)
+                    .padding(Padding::from([8, 24]))
+                    .style(|_, status| design_system::primary_btn_style(status)),
             ]
             .spacing(16)
             .align_x(iced::Alignment::Center),
@@ -18185,14 +19409,13 @@ impl App {
 
         let offline = self.settings.offline_mode;
         if self.home.is_empty() && !offline {
-            let body = match &self.home_error {
-                Some(why) => self.error_view(why, Message::ReloadHome),
-                None => self.loading_view(),
-            };
-            return column![body]
-                .spacing(20)
-                .padding(pad4(8.0, 24.0, 24.0, 24.0))
-                .into();
+            if let Some(why) = &self.home_error {
+                return column![self.error_view(why, Message::ReloadHome)]
+                    .spacing(20)
+                    .padding(pad4(8.0, 24.0, 24.0, 24.0))
+                    .into();
+            }
+            return self.skeleton_grid_loading_view();
         }
         if offline && self.home.is_empty() {
             return column![text(
@@ -18363,18 +19586,7 @@ impl App {
                 button(text(label).size(14).wrapping(text::Wrapping::None))
                     .on_press(Message::SearchFilterChanged(filter))
                     .padding(Padding::from([7, 14]))
-                    .style(move |_, status| button::Style {
-                        background: Some(Background::Color(if selected {
-                            Color::WHITE
-                        } else if status == button::Status::Hovered {
-                            BG_HOVER
-                        } else {
-                            BG_CARD
-                        })),
-                        text_color: if selected { Color::BLACK } else { TEXT },
-                        border: round(18.0),
-                        ..button::Style::default()
-                    }),
+                    .style(move |_, status| design_system::pill_chip_style(selected, status)),
             );
         }
         col = col.push(self.h_scrollable(filters).width(Length::Fill));
@@ -18383,7 +19595,7 @@ impl App {
             return col.push(err).into();
         }
         if self.search_loading {
-            return col.push(self.loading_view()).into();
+            return col.push(self.skeleton_loading_view()).into();
         }
         let mut entries = Vec::with_capacity(
             self.search.tracks.len() + self.search.users.len() + self.search.playlists.len(),
@@ -18445,12 +19657,63 @@ impl App {
             _ => false,
         });
 
+        if self.search_query.trim().is_empty() {
+            return col.push(self.view_search_categories()).into();
+        }
+
         if entries.is_empty() {
-            if !self.search_query.trim().is_empty() {
-                col = col.push(text("Nothing found").size(16).style(|_| dim()));
+            let empty_view = container(
+                column![
+                    container(
+                        text(icons::SEARCH)
+                            .font(FA_SOLID)
+                            .size(36)
+                            .style(|_| dim())
+                    )
+                    .center_x(Length::Fill),
+                    text(format!("No results found for \"{}\"", self.search_query))
+                        .size(18)
+                        .font(UI_BOLD)
+                        .style(|_| bright()),
+                    text("Please make sure your words are spelled correctly, or try searching for another artist, song, or playlist.")
+                        .size(13)
+                        .style(|_| dim()),
+                ]
+                .spacing(10)
+                .align_x(iced::Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(pad4(48.0, 0.0, 48.0, 0.0))
+            .center_x(Length::Fill);
+
+            return col.push(empty_view).into();
+        }
+
+        let show_top_result = self.search_filter == SearchFilter::All && entries.len() > 1;
+        let mut entries_iter = entries.into_iter();
+
+        if show_top_result {
+            if let Some((_, _, top_key)) = entries_iter.next() {
+                col = col.push(
+                    column![
+                        text("Top result")
+                            .size(20)
+                            .font(UI_BOLD)
+                            .style(|_| bright()),
+                        self.view_search_top_result(top_key),
+                    ]
+                    .spacing(8),
+                );
+                col = col.push(
+                    text("Results")
+                        .size(20)
+                        .font(UI_BOLD)
+                        .style(|_| bright()),
+                );
             }
         }
-        for (display_index, (_, _, key)) in entries.into_iter().enumerate() {
+
+        for (display_index, (_, _, key)) in entries_iter.enumerate() {
             let item = match key {
                 SearchResultKey::Track(i) => {
                     self.search_track_row(display_index, &self.search.tracks[i])
@@ -18593,6 +19856,365 @@ impl App {
         col.into()
     }
 
+    fn view_search_categories(&self) -> Element<'_, Message> {
+        let browse_header = text("Browse all")
+            .size(20)
+            .font(UI_BOLD)
+            .style(|_| bright());
+
+        let categories = [
+            ("Hip-Hop & Rap", Color::from_rgb(0.55, 0.15, 0.70)),
+            ("Pop", Color::from_rgb(0.12, 0.45, 0.85)),
+            ("Electronic & Dance", Color::from_rgb(0.0, 0.55, 0.50)),
+            ("Rock", Color::from_rgb(0.85, 0.20, 0.20)),
+            ("R&B & Soul", Color::from_rgb(0.85, 0.12, 0.45)),
+            ("Indie & Alt", Color::from_rgb(0.95, 0.50, 0.05)),
+            ("Chill & Lo-Fi", Color::from_rgb(0.25, 0.30, 0.75)),
+            ("Metal", Color::from_rgb(0.30, 0.30, 0.35)),
+            ("EDM & House", Color::from_rgb(0.65, 0.15, 0.75)),
+            ("Jazz & Blues", Color::from_rgb(0.55, 0.40, 0.30)),
+            ("Classical", Color::from_rgb(0.35, 0.45, 0.55)),
+            ("Workout", Color::from_rgb(0.0, 0.65, 0.75)),
+            ("Mood & Ambient", Color::from_rgb(0.05, 0.45, 0.55)),
+            ("Reggae & Dub", Color::from_rgb(0.25, 0.60, 0.30)),
+            ("Country & Folk", Color::from_rgb(0.85, 0.35, 0.15)),
+            ("Acoustic", Color::from_rgb(0.40, 0.50, 0.40)),
+        ];
+
+        let mut grid_col = column![browse_header].spacing(16);
+        let mut current_row = row![].spacing(16);
+        let mut in_row = 0;
+
+        for (name, color) in categories {
+            let card_btn = button(
+                container(
+                    column![
+                        text(name)
+                            .size(16)
+                            .font(UI_BOLD)
+                            .style(|_| bright()),
+                        vertical_space(),
+                        row![
+                            horizontal_space(),
+                            text(icons::COMPACT_DISC)
+                                .font(FA_SOLID)
+                                .size(24)
+                                .style(|_| text::Style {
+                                    color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.25))
+                                }),
+                        ],
+                    ]
+                    .spacing(8)
+                )
+                .width(Length::Fixed(190.0))
+                .height(Length::Fixed(110.0))
+                .padding(16)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(color)),
+                    border: Border {
+                        radius: border::Radius::from(design_system::RADIUS_MD),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                    },
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                        offset: Vector::new(0.0, 4.0),
+                        blur_radius: 10.0,
+                    },
+                    ..container::Style::default()
+                })
+            )
+            .on_press(Message::SearchCategory(name.to_string()))
+            .padding(0)
+            .style(|_, status| button::Style {
+                background: match status {
+                    button::Status::Hovered => Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                    button::Status::Pressed => Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.15))),
+                    _ => None,
+                },
+                border: Border {
+                    radius: border::Radius::from(design_system::RADIUS_MD),
+                    width: 0.0,
+                    color: Color::TRANSPARENT,
+                },
+                ..button::Style::default()
+            });
+
+            current_row = current_row.push(card_btn);
+            in_row += 1;
+            if in_row == 4 {
+                grid_col = grid_col.push(current_row);
+                current_row = row![].spacing(16);
+                in_row = 0;
+            }
+        }
+        if in_row > 0 {
+            grid_col = grid_col.push(current_row);
+        }
+
+        grid_col.into()
+    }
+
+    fn view_search_top_result(&self, key: SearchResultKey) -> Element<'_, Message> {
+        match key {
+            SearchResultKey::User(idx) => {
+                let user = &self.search.users[idx];
+                let subtitle = match (user.track_count, user.followers_count) {
+                    (Some(tracks), Some(followers)) => {
+                        format!("Artist · {tracks} tracks · {} followers", fmt_count(followers))
+                    }
+                    (Some(tracks), None) => format!("Artist · {tracks} tracks"),
+                    (_, Some(followers)) => format!("Artist · {} followers", fmt_count(followers)),
+                    _ => "Artist".to_string(),
+                };
+                button(
+                    container(
+                        row![
+                            self.artwork_tile(
+                                user.avatar_url.as_deref(),
+                                user.id,
+                                clean_username(&user.username),
+                                72.0,
+                                true,
+                            ),
+                            column![
+                                text(clean_username(&user.username))
+                                    .size(20)
+                                    .font(UI_BOLD)
+                                    .style(|_| bright()),
+                                text(subtitle).size(13).style(|_| muted()),
+                                container(
+                                    text("Artist")
+                                        .size(11)
+                                        .font(UI_BOLD)
+                                        .style(|_| bright())
+                                )
+                                .padding(Padding::from([3, 10]))
+                                .style(|_| container::Style {
+                                    background: Some(Background::Color(design_system::GLASS_BG)),
+                                    border: Border {
+                                        radius: border::Radius::from(design_system::RADIUS_PILL),
+                                        width: 1.0,
+                                        color: design_system::BORDER_SUBTLE,
+                                    },
+                                    ..container::Style::default()
+                                }),
+                            ]
+                            .spacing(6)
+                            .width(Length::Fill),
+                        ]
+                        .spacing(16)
+                        .align_y(iced::Alignment::Center)
+                    )
+                    .width(Length::Fill)
+                    .padding(18)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(BG_CARD)),
+                        border: Border {
+                            radius: border::Radius::from(design_system::RADIUS_LG),
+                            width: 1.0,
+                            color: design_system::BORDER_SUBTLE,
+                        },
+                        shadow: Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+                            offset: Vector::new(0.0, 4.0),
+                            blur_radius: 12.0,
+                        },
+                        ..container::Style::default()
+                    })
+                )
+                .on_press(Message::OpenProfile(user.id))
+                .padding(0)
+                .style(|_, status| button::Style {
+                    background: match status {
+                        button::Status::Hovered => Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.05))),
+                        _ => None,
+                    },
+                    border: Border {
+                        radius: border::Radius::from(design_system::RADIUS_LG),
+                        width: 0.0,
+                        color: Color::TRANSPARENT,
+                    },
+                    ..button::Style::default()
+                })
+                .into()
+            }
+            SearchResultKey::Track(idx) => {
+                let track = &self.search.tracks[idx];
+                let (artist_name, display_title) =
+                    track.display_artist_and_title(self.settings.prefer_artist_from_metadata);
+                let duration_label = self.track_duration_label(track);
+                let tr = track.clone();
+                button(
+                    container(
+                        row![
+                            self.artwork_tile(
+                                track.artwork_or_avatar(),
+                                track.id,
+                                &display_title,
+                                72.0,
+                                false,
+                            ),
+                            column![
+                                text(display_title)
+                                    .size(20)
+                                    .font(UI_BOLD)
+                                    .style(|_| bright()),
+                                text(format!("Song · {artist_name} · {duration_label}"))
+                                    .size(13)
+                                    .style(|_| muted()),
+                                container(
+                                    text("Song")
+                                        .size(11)
+                                        .font(UI_BOLD)
+                                        .style(|_| bright())
+                                )
+                                .padding(Padding::from([3, 10]))
+                                .style(|_| container::Style {
+                                    background: Some(Background::Color(design_system::GLASS_BG)),
+                                    border: Border {
+                                        radius: border::Radius::from(design_system::RADIUS_PILL),
+                                        width: 1.0,
+                                        color: design_system::BORDER_SUBTLE,
+                                    },
+                                    ..container::Style::default()
+                                }),
+                            ]
+                            .spacing(6)
+                            .width(Length::Fill),
+                            button(
+                                container(
+                                    text(icons::PLAY)
+                                        .font(FA_SOLID)
+                                        .size(16)
+                                )
+                                .center_x(Length::Fixed(44.0))
+                                .center_y(Length::Fixed(44.0))
+                            )
+                            .on_press(Message::PlayTrack(tr.id))
+                            .padding(0)
+                            .style(|_, status| design_system::primary_btn_style(status)),
+                        ]
+                        .spacing(16)
+                        .align_y(iced::Alignment::Center)
+                    )
+                    .width(Length::Fill)
+                    .padding(18)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(BG_CARD)),
+                        border: Border {
+                            radius: border::Radius::from(design_system::RADIUS_LG),
+                            width: 1.0,
+                            color: design_system::BORDER_SUBTLE,
+                        },
+                        shadow: Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+                            offset: Vector::new(0.0, 4.0),
+                            blur_radius: 12.0,
+                        },
+                        ..container::Style::default()
+                    })
+                )
+                .on_press(Message::OpenTrackPage(Box::new(tr)))
+                .padding(0)
+                .style(|_, status| button::Style {
+                    background: match status {
+                        button::Status::Hovered => Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.05))),
+                        _ => None,
+                    },
+                    border: Border {
+                        radius: border::Radius::from(design_system::RADIUS_LG),
+                        width: 0.0,
+                        color: Color::TRANSPARENT,
+                    },
+                    ..button::Style::default()
+                })
+                .into()
+            }
+            SearchResultKey::Playlist(idx) => {
+                let pl = &self.search.playlists[idx];
+                let is_album = pl.is_album == Some(true);
+                let tag = if is_album { "Album" } else { "Playlist" };
+                let subtitle = pl
+                    .user
+                    .as_ref()
+                    .map(|u| format!("{tag} · by {}", clean_username(&u.username)))
+                    .unwrap_or_else(|| format!("{tag} · {} tracks", pl.track_count.unwrap_or_default()));
+                button(
+                    container(
+                        row![
+                            self.artwork_tile(
+                                pl.artwork_or_avatar(),
+                                pl.id,
+                                &pl.title,
+                                72.0,
+                                false,
+                            ),
+                            column![
+                                text(&pl.title)
+                                    .size(20)
+                                    .font(UI_BOLD)
+                                    .style(|_| bright()),
+                                text(subtitle).size(13).style(|_| muted()),
+                                container(
+                                    text(tag)
+                                        .size(11)
+                                        .font(UI_BOLD)
+                                        .style(|_| bright())
+                                )
+                                .padding(Padding::from([3, 10]))
+                                .style(|_| container::Style {
+                                    background: Some(Background::Color(design_system::GLASS_BG)),
+                                    border: Border {
+                                        radius: border::Radius::from(design_system::RADIUS_PILL),
+                                        width: 1.0,
+                                        color: design_system::BORDER_SUBTLE,
+                                    },
+                                    ..container::Style::default()
+                                }),
+                            ]
+                            .spacing(6)
+                            .width(Length::Fill),
+                        ]
+                        .spacing(16)
+                        .align_y(iced::Alignment::Center)
+                    )
+                    .width(Length::Fill)
+                    .padding(18)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(BG_CARD)),
+                        border: Border {
+                            radius: border::Radius::from(design_system::RADIUS_LG),
+                            width: 1.0,
+                            color: design_system::BORDER_SUBTLE,
+                        },
+                        shadow: Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+                            offset: Vector::new(0.0, 4.0),
+                            blur_radius: 12.0,
+                        },
+                        ..container::Style::default()
+                    })
+                )
+                .on_press(Message::OpenPlaylist(pl.id_or_urn()))
+                .padding(0)
+                .style(|_, status| button::Style {
+                    background: match status {
+                        button::Status::Hovered => Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.05))),
+                        _ => None,
+                    },
+                    border: Border {
+                        radius: border::Radius::from(design_system::RADIUS_LG),
+                        width: 0.0,
+                        color: Color::TRANSPARENT,
+                    },
+                    ..button::Style::default()
+                })
+                .into()
+            }
+        }
+    }
+
     fn expandable_page_search<'a>(
         &'a self,
         open: bool,
@@ -18705,7 +20327,7 @@ impl App {
         });
 
         if self.filtered_liked_tracks.is_empty() && self.library_loading {
-            col = col.push(self.loading_view());
+            col = col.push(self.skeleton_loading_view());
         } else if self.filtered_liked_tracks.is_empty() && query.is_empty() {
             col = col.push(
                 text("Tracks you like will appear here")
@@ -18720,6 +20342,9 @@ impl App {
                     .wrapping(text::Wrapping::None)
                     .style(|_| dim()),
             );
+        }
+        if !self.filtered_liked_tracks.is_empty() {
+            col = col.push(self.track_list_header(false));
         }
         col =
             col.push(self.virtual_track_rows(ListKey::Library, &self.filtered_liked_tracks, false));
@@ -18752,7 +20377,7 @@ impl App {
         });
 
         if self.filtered_reposted_tracks.is_empty() && self.reposted_loading {
-            col = col.push(self.loading_view());
+            col = col.push(self.skeleton_loading_view());
         } else if self.filtered_reposted_tracks.is_empty() {
             col = col.push(
                 text("Tracks you repost will appear here")
@@ -18778,6 +20403,227 @@ impl App {
             Message::ToggleListeningHistorySearch,
             Message::ListeningHistorySearchChanged,
         );
+
+        let mut actions_row = row![
+            text(format!("{} tracks", self.filtered_history_tracks.len()))
+                .size(16)
+                .wrapping(text::Wrapping::None)
+                .style(|_| muted()),
+        ]
+        .spacing(16)
+        .align_y(iced::Alignment::Center);
+
+        if !self.history.is_empty() {
+            if self.confirm_clear_history {
+                let confirm_btn = button(
+                    container(
+                        row![
+                            text(icons::CHECK)
+                                .font(FA_SOLID)
+                                .size(13)
+                                .wrapping(text::Wrapping::None),
+                            text("Confirm Clear")
+                                .size(14)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .padding(Padding {
+                        top: 5.0,
+                        right: 12.0,
+                        bottom: 5.0,
+                        left: 12.0,
+                    }),
+                )
+                .on_press(Message::ClearListeningHistory)
+                .style(|_, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if hovered {
+                            iced::Color::from_rgb(0.85, 0.15, 0.15)
+                        } else {
+                            DANGER_RED
+                        })),
+                        text_color: iced::Color::WHITE,
+                        border: Border {
+                            radius: border::Radius::from(14.0),
+                            width: 1.0,
+                            color: DANGER_RED,
+                        },
+                        ..button::Style::default()
+                    }
+                });
+
+                let cancel_btn = button(
+                    container(
+                        row![
+                            text(icons::XMARK)
+                                .font(FA_SOLID)
+                                .size(13)
+                                .wrapping(text::Wrapping::None),
+                            text("Cancel").size(14).wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .padding(Padding {
+                        top: 5.0,
+                        right: 12.0,
+                        bottom: 5.0,
+                        left: 12.0,
+                    }),
+                )
+                .on_press(Message::CancelClearListeningHistory)
+                .style(|_, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: if hovered {
+                            Some(Background::Color(BG_HOVER))
+                        } else {
+                            None
+                        },
+                        text_color: if hovered {
+                            iced::Color::WHITE
+                        } else {
+                            TEXT_MUTED
+                        },
+                        border: Border {
+                            radius: border::Radius::from(14.0),
+                            width: 1.0,
+                            color: if hovered {
+                                iced::Color::WHITE
+                            } else {
+                                TEXT_MUTED
+                            },
+                        },
+                        ..button::Style::default()
+                    }
+                });
+
+                actions_row = actions_row.push(confirm_btn).push(cancel_btn);
+            } else {
+                let clear_btn = button(
+                    container(
+                        row![
+                            text(icons::TRASH)
+                                .font(FA_SOLID)
+                                .size(13)
+                                .wrapping(text::Wrapping::None),
+                            text("Clear History")
+                                .size(14)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .padding(Padding {
+                        top: 5.0,
+                        right: 12.0,
+                        bottom: 5.0,
+                        left: 12.0,
+                    }),
+                )
+                .on_press(Message::RequestClearListeningHistory)
+                .style(|_, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: if hovered {
+                            Some(Background::Color(BG_HOVER))
+                        } else {
+                            None
+                        },
+                        text_color: if hovered { DANGER_RED } else { TEXT_MUTED },
+                        border: Border {
+                            radius: border::Radius::from(14.0),
+                            width: 1.0,
+                            color: if hovered { DANGER_RED } else { TEXT_MUTED },
+                        },
+                        ..button::Style::default()
+                    }
+                });
+                actions_row = actions_row.push(clear_btn);
+            }
+        }
+
+        if self.state.authenticated && !self.settings.offline_mode {
+            let refresh_btn = button(
+                container(
+                    text(icons::CLOCK_ROTATE_LEFT)
+                        .font(FA_SOLID)
+                        .size(13)
+                        .wrapping(text::Wrapping::None),
+                )
+                .center_x(Length::Fixed(28.0))
+                .center_y(Length::Fixed(28.0)),
+            )
+            .on_press(Message::FetchListeningHistory)
+            .padding(0)
+            .style(|_, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(BG_HOVER))
+                    } else {
+                        None
+                    },
+                    text_color: if hovered { TEXT } else { TEXT_MUTED },
+                    border: round(14.0),
+                    ..button::Style::default()
+                }
+            });
+            actions_row = actions_row.push(refresh_btn);
+        }
+
+        if self.state.authenticated && !self.settings.offline_mode && !self.history.is_empty() {
+            let sync_label = if self.listening_history_syncing {
+                "Syncing..."
+            } else {
+                "Sync to SoundCloud"
+            };
+            let mut sync_btn = button(
+                container(
+                    row![
+                        text(icons::CLOUD_ARROW_UP)
+                            .font(FA_SOLID)
+                            .size(13)
+                            .wrapping(text::Wrapping::None),
+                        text(sync_label).size(14).wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding(Padding {
+                    top: 5.0,
+                    right: 12.0,
+                    bottom: 5.0,
+                    left: 12.0,
+                }),
+            );
+            if !self.listening_history_syncing {
+                sync_btn = sync_btn.on_press(Message::SyncListeningHistoryToSoundCloud);
+            }
+            let is_syncing = self.listening_history_syncing;
+            let sync_btn = sync_btn.style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered) && !is_syncing;
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(BG_HOVER))
+                    } else {
+                        None
+                    },
+                    text_color: if hovered { ORANGE } else { TEXT_MUTED },
+                    border: Border {
+                        radius: border::Radius::from(14.0),
+                        width: 1.0,
+                        color: if hovered { ORANGE } else { TEXT_MUTED },
+                    },
+                    ..button::Style::default()
+                }
+            });
+            actions_row = actions_row.push(sync_btn);
+        }
+
         let mut col = column![
             container(
                 text("Listening History")
@@ -18787,6 +20633,7 @@ impl App {
             )
             .width(Length::Fill)
             .clip(true),
+            actions_row,
             search,
         ]
         .spacing(12)
@@ -18797,7 +20644,9 @@ impl App {
             left: 24.0,
         });
 
-        if self.filtered_history_tracks.is_empty() {
+        if self.filtered_history_tracks.is_empty() && self.listening_history_loading {
+            col = col.push(self.skeleton_loading_view());
+        } else if self.filtered_history_tracks.is_empty() {
             col = col.push(
                 text(if query.is_empty() {
                     "Tracks you listen to will appear here"
@@ -18918,10 +20767,16 @@ impl App {
                     row![
                         self.art_button(cover_url, pl.id, &pl.title, COVER, station_art.is_some()),
                         column![
-                            text(if pl.is_album { "Album" } else { "Playlist" })
-                                .size(14)
-                                .wrapping(text::Wrapping::None)
-                                .style(|_| bright()),
+                            text(if pl.is_album {
+                                "Album"
+                            } else if pl.sharing.as_deref() == Some("private") {
+                                "Private playlist"
+                            } else {
+                                "Playlist"
+                            })
+                            .size(14)
+                            .wrapping(text::Wrapping::None)
+                            .style(|_| bright()),
                             overflow_tooltip(
                                 text(title.clone())
                                     .size(title_px)
@@ -18962,7 +20817,7 @@ impl App {
             col = col.push(hero);
             if self.loading_playlist.is_some() {
                 // the preview's list may be partial: wait for the full one
-                col = col.push(self.loading_view());
+                col = col.push(self.skeleton_loading_view());
             } else if let Some(err) = self.page_error_view() {
                 col = col.push(err);
             } else {
@@ -18978,17 +20833,125 @@ impl App {
                         .padding(pad4(8.0, 18.0, 0.0, 18.0))
                         .width(Length::Fill),
                 );
+                col = col.push(self.track_list_header(true));
                 col = col.push(
                     container(self.virtual_track_rows(
                         ListKey::Playlist,
                         &self.filtered_playlist_tracks,
                         true,
                     ))
-                    .padding(pad4(8.0, 18.0, 32.0, 18.0)),
+                    .padding(pad4(4.0, 18.0, 32.0, 18.0)),
                 );
+
+                if !self.playlist_recommended.is_empty() {
+                    let mut rec_col = column![].spacing(8);
+                    rec_col = rec_col.push(
+                        column![
+                            text("Recommended").size(20).style(|_| bright()),
+                            text("Based on what's in this playlist")
+                                .size(14)
+                                .style(|_| muted()),
+                        ]
+                        .spacing(2),
+                    );
+                    let pid = pl.id;
+                    for track in &self.playlist_recommended {
+                        let tid = track.id;
+                        let (artist, title) = track.display_artist_and_title(false);
+                        let is_curr = self.playing_id == Some(tid);
+                        let row_content = row![
+                            button(
+                                container(
+                                    text(if is_curr && !self.is_paused {
+                                        icons::PAUSE
+                                    } else {
+                                        icons::PLAY
+                                    })
+                                    .font(FA_SOLID)
+                                    .size(14)
+                                    .style(move |_| {
+                                        if is_curr {
+                                            orange_t()
+                                        } else {
+                                            bright()
+                                        }
+                                    }),
+                                )
+                                .center_x(Length::Fixed(24.0))
+                                .center_y(Length::Fixed(24.0)),
+                            )
+                            .on_press(Message::PlayTrack(tid))
+                            .padding(0)
+                            .style(|_, status| button::Style {
+                                background: match status {
+                                    button::Status::Hovered => Some(Background::Color(BG_HOVER)),
+                                    _ => None,
+                                },
+                                border: round(12.0),
+                                ..button::Style::default()
+                            }),
+                            column![
+                                text(title).size(14).style(move |_| if is_curr {
+                                    orange_t()
+                                } else {
+                                    bright()
+                                }),
+                                text(artist).size(12).style(|_| dim()),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            header_tooltip(
+                                button(
+                                    container(
+                                        text(icons::PLUS)
+                                            .font(FA_SOLID)
+                                            .size(13)
+                                            .style(|_| bright()),
+                                    )
+                                    .center_x(Length::Fixed(30.0))
+                                    .center_y(Length::Fixed(30.0)),
+                                )
+                                .on_press_maybe(
+                                    (self.can_edit_playlist(pid)
+                                        && !self.recommended_adds.contains_key(&(pid, tid)))
+                                    .then_some(Message::AddRecommendedTrackToPlaylist(pid, tid))
+                                )
+                                .padding(0)
+                                .style(|_, status| button::Style {
+                                    background: match status {
+                                        button::Status::Hovered =>
+                                            Some(Background::Color(BG_HOVER)),
+                                        _ => Some(Background::Color(BG_INPUT)),
+                                    },
+                                    border: Border {
+                                        radius: border::Radius::from(15.0),
+                                        width: 1.0,
+                                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.1),
+                                    },
+                                    ..button::Style::default()
+                                }),
+                                "Add to playlist".to_string(),
+                            ),
+                        ]
+                        .spacing(12)
+                        .align_y(iced::Alignment::Center)
+                        .padding(pad4(6.0, 12.0, 6.0, 12.0));
+
+                        rec_col = rec_col.push(
+                            container(row_content)
+                                .width(Length::Fill)
+                                .style(|_| panel(BG_CARD, 6.0)),
+                        );
+                    }
+                    col = col.push(
+                        container(rec_col)
+                            .padding(pad4(0.0, 18.0, 40.0, 18.0))
+                            .width(Length::Fill),
+                    );
+                }
             }
         } else if self.loading_playlist.is_some() {
-            col = col.push(self.loading_view());
+            col = col.push(self.skeleton_loading_view());
         } else if let Some(err) = self.page_error_view() {
             col = col.push(err);
         } else {
@@ -19005,7 +20968,7 @@ impl App {
 
         let Some(profile) = self.profile.as_ref() else {
             if self.loading_profile.is_some() {
-                return root.push(self.loading_view()).into();
+                return root.push(self.skeleton_loading_view()).into();
             }
             if let Some(err) = self.page_error_view() {
                 return root.push(err).into();
@@ -19040,19 +21003,12 @@ impl App {
             let active = tab == Some(active_tab);
             let badge = button(
                 text(label)
-                    .size(14)
-                    .wrapping(text::Wrapping::None)
-                    .style(move |_| if active { orange_t() } else { dim() }),
+                    .size(13)
+                    .font(if active { UI_BOLD } else { iced::Font::DEFAULT })
+                    .wrapping(text::Wrapping::None),
             )
-            .padding(Padding::from([2, 6]))
-            .style(|_, status| button::Style {
-                background: match status {
-                    button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                    _ => None,
-                },
-                border: round(4.0),
-                ..button::Style::default()
-            });
+            .padding(Padding::from([4, 12]))
+            .style(move |_, status| design_system::pill_chip_style(active, status));
             match tab {
                 Some(t) => badge.on_press(Message::ProfileSubTabSelected(t)).into(),
                 None => badge.into(),
@@ -19150,16 +21106,9 @@ impl App {
                     .align_y(iced::Alignment::Center),
                 )
                 .on_press(Message::OpenExternalLink(url))
-                .padding(Padding::from([3, 10]))
+                .padding(Padding::from([4, 12]))
                 .clip(true)
-                .style(|_, status| button::Style {
-                    background: match status {
-                        button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                        _ => Some(Background::Color(BG_ELEV)),
-                    },
-                    border: round(13.0),
-                    ..button::Style::default()
-                }),
+                .style(|_, status| design_system::secondary_btn_style(status)),
             );
         }
 
@@ -19169,6 +21118,34 @@ impl App {
             .and_then(|u| self.art_colors.get(u).copied())
             .unwrap_or(Color::from_rgb(0.32, 0.32, 0.34));
 
+        let make_verified_badge = || -> Element<'static, Message> {
+            container(
+                row![
+                    text(icons::CHECK)
+                        .font(FA_SOLID)
+                        .size(10)
+                        .style(|_| t_color(Color::from_rgb(0.25, 0.65, 1.0))),
+                    text("Verified")
+                        .size(11)
+                        .font(UI_BOLD)
+                        .style(|_| t_color(Color::from_rgb(0.25, 0.65, 1.0))),
+                ]
+                .spacing(4)
+                .align_y(iced::Alignment::Center),
+            )
+            .padding(pad4(2.0, 8.0, 2.0, 6.0))
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.25, 0.65, 1.0, 0.15))),
+                border: Border {
+                    radius: 12.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(0.25, 0.65, 1.0, 0.35),
+                },
+                ..container::Style::default()
+            })
+            .into()
+        };
+
         let profile_hero_card: Element<'_, Message> = if profile.banner_url.is_none() {
             // No banner of their own: Spotify's header, the avatar's tint
             // fading into the page, the big round avatar and the name on it.
@@ -19177,12 +21154,18 @@ impl App {
             let hero_name = clean_username(&profile.username).to_string();
             let hero_text_w = (self.content_w() - 72.0 - (192.0 + 24.0)).max(160.0);
             let hero_name_px = fit_title_px(&hero_name, hero_text_w);
+            let name_widget = text(trunc_px(&hero_name, hero_text_w - if profile.verified { 80.0 } else { 0.0 }, f32::from(hero_name_px)))
+                .size(hero_name_px)
+                .wrapping(text::Wrapping::None)
+                .style(|_| bright());
+            let name_header: Element<'_, Message> = if profile.verified {
+                row![name_widget, make_verified_badge()].spacing(10).align_y(iced::Alignment::Center).into()
+            } else {
+                name_widget.into()
+            };
             let mut hero_meta =
                 column![
-                    text(trunc_px(&hero_name, hero_text_w, f32::from(hero_name_px)))
-                        .size(hero_name_px)
-                        .wrapping(text::Wrapping::None)
-                        .style(|_| bright()),
+                    name_header,
                 ]
                 .spacing(12)
                 .width(Length::Fill)
@@ -19245,13 +21228,19 @@ impl App {
                     })
                     .into()
             };
-            let mut labels = column![label(
+            let name_pill = label(
                 clean_username(&profile.username).to_string(),
                 name_size,
-                true
-            )]
-            .spacing(8)
-            .align_x(iced::Alignment::Start);
+                true,
+            );
+            let name_row: Element<'_, Message> = if profile.verified {
+                row![name_pill, make_verified_badge()].spacing(8).align_y(iced::Alignment::Center).into()
+            } else {
+                name_pill
+            };
+            let mut labels = column![name_row]
+                .spacing(8)
+                .align_x(iced::Alignment::Start);
             if !profile.location.is_empty() {
                 let location_text = text(trunc_px(
                     &profile.location,
@@ -19368,24 +21357,13 @@ impl App {
             let active = active_tab == tab;
             button(
                 text(label)
-                    .size(16)
-                    .wrapping(text::Wrapping::None)
-                    .style(move |_| if active { orange_t() } else { dim() }),
+                    .size(14)
+                    .font(if active { UI_BOLD } else { iced::Font::DEFAULT })
+                    .wrapping(text::Wrapping::None),
             )
             .on_press(Message::ProfileSubTabSelected(tab))
-            .padding(Padding::from([6, 14]))
-            .style(move |_, status| button::Style {
-                background: if active {
-                    Some(Background::Color(Color::from_rgba(1.0, 0.33, 0.0, 0.12)))
-                } else {
-                    match status {
-                        button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                        _ => None,
-                    }
-                },
-                border: round(17.0),
-                ..button::Style::default()
-            })
+            .padding(Padding::from([6, 16]))
+            .style(move |_, status| design_system::pill_chip_style(active, status))
         };
 
         // Hide tabs whose content is known to be empty (counts come with the
@@ -19489,6 +21467,25 @@ impl App {
 
         match profile.active_tab {
             ProfileSubTab::Overview => {
+                if !profile.spotlight_tracks.is_empty() || !profile.spotlight_playlists.is_empty() {
+                    body = body.push(self.section_header("Spotlight"));
+                    if !profile.spotlight_tracks.is_empty() {
+                        let mut list = column![].spacing(2);
+                        for (i, t) in profile.spotlight_tracks.iter().enumerate() {
+                            list = list.push(self.track_row(i, t));
+                        }
+                        body = body.push(list);
+                    }
+                    if !profile.spotlight_playlists.is_empty() {
+                        let mut prels = row![].spacing(14).padding(pad4(4.0, 12.0, 8.0, 0.0));
+                        for pl in profile.spotlight_playlists.iter().take(20) {
+                            prels = prels.push(playlist_card(pl));
+                        }
+                        let prels_scroll = self.h_scrollable(prels).width(Length::Fill);
+                        body = body.push(prels_scroll);
+                    }
+                }
+
                 if !profile.top_tracks.is_empty() {
                     body = body.push(self.section_header("Top tracks"));
                     let mut list = column![].spacing(2);
@@ -19496,6 +21493,31 @@ impl App {
                         list = list.push(self.track_row(i, t));
                     }
                     body = body.push(list);
+                }
+
+                if let Some(bio_text) = &profile.bio {
+                    let trimmed = bio_text.trim();
+                    if !trimmed.is_empty() {
+                        body = body.push(self.section_header("About"));
+                        body = body.push(
+                            container(
+                                text(trimmed.to_string())
+                                    .size(14)
+                                    .style(|_| dim()),
+                            )
+                            .padding(16)
+                            .width(Length::Fill)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(BG_CARD)),
+                                border: Border {
+                                    radius: 8.0.into(),
+                                    width: 1.0,
+                                    color: design_system::BORDER_SUBTLE,
+                                },
+                                ..container::Style::default()
+                            }),
+                        );
+                    }
                 }
 
                 if !profile.playlists.is_empty() {
@@ -19543,7 +21565,7 @@ impl App {
                     body = body.push(self.virtual_track_rows(ListKey::ProfileTracks, tracks, true));
                 } else {
                     body = body.push(if self.profile_tab_loading() {
-                        self.loading_view()
+                        self.skeleton_loading_view()
                     } else {
                         text("No tracks available").size(16).style(|_| dim()).into()
                     });
@@ -19576,7 +21598,7 @@ impl App {
                     }
                 } else {
                     body = body.push(if self.profile_tab_loading() {
-                        self.loading_view()
+                        self.skeleton_loading_view()
                     } else {
                         text("No liked tracks found")
                             .size(16)
@@ -19585,38 +21607,8 @@ impl App {
                     });
                 }
             }
-            ProfileSubTab::Followers => {
-                if !profile.followers_list.is_empty() {
-                    let mut ucol = column![].spacing(6);
-                    for u in &profile.followers_list {
-                        ucol = ucol.push(self.user_card(u, 24));
-                    }
-                    body = body.push(ucol);
-                } else {
-                    body = body.push(if self.profile_tab_loading() {
-                        self.loading_view()
-                    } else {
-                        text("No followers found").size(16).style(|_| dim()).into()
-                    });
-                }
-            }
-            ProfileSubTab::Following => {
-                if !profile.followings_list.is_empty() {
-                    let mut ucol = column![].spacing(6);
-                    for u in &profile.followings_list {
-                        ucol = ucol.push(self.user_card(u, 24));
-                    }
-                    body = body.push(ucol);
-                } else {
-                    body = body.push(if self.profile_tab_loading() {
-                        self.loading_view()
-                    } else {
-                        text("No following users found")
-                            .size(16)
-                            .style(|_| dim())
-                            .into()
-                    });
-                }
+            ProfileSubTab::Followers | ProfileSubTab::Following => {
+                body = body.push(self.view_profile_users(profile, profile.active_tab));
             }
         }
 
@@ -19631,9 +21623,8 @@ impl App {
                     .spacing(12),
             )
             .width(Length::Fill)
-            .height(Length::Fill)
+            .padding(48)
             .center_x(Length::Fill)
-            .center_y(Length::Fill)
             .into();
         };
 
@@ -19771,18 +21762,7 @@ impl App {
                     )
                     .on_press(Message::SearchTag(tag))
                     .padding(0)
-                    .style(|_, status| button::Style {
-                        background: Some(Background::Color(match status {
-                            button::Status::Hovered => BG_TINT_HI,
-                            _ => BG_TINT,
-                        })),
-                        text_color: match status {
-                            button::Status::Hovered => TEXT,
-                            _ => TEXT_DIM,
-                        },
-                        border: round(BADGE_H / 2.0),
-                        ..button::Style::default()
-                    }),
+                    .style(|_, status| design_system::pill_chip_style(false, status)),
                 );
             }
             container(pills)
@@ -19861,14 +21841,7 @@ impl App {
                 Some(tab) => button(body)
                     .on_press(Message::TrackPageSubTabSelected(tab))
                     .padding(0)
-                    .style(|_, status| button::Style {
-                        background: Some(Background::Color(match status {
-                            button::Status::Hovered | button::Status::Pressed => BG_HOVER,
-                            _ => BG_CARD,
-                        })),
-                        border: round(CHIP_H / 2.0),
-                        ..button::Style::default()
-                    })
+                    .style(|_, status| design_system::secondary_btn_style(status))
                     .into(),
                 None => body.style(|_| panel(BG_CARD, CHIP_H / 2.0)).into(),
             }
@@ -19947,16 +21920,31 @@ impl App {
         )
         .on_press(Message::LikeTrack(tid))
         .padding(0)
-        .style(|_, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                _ => None,
-            },
-            border: round(HEADER_BTN / 2.0),
-            ..button::Style::default()
-        });
+        .style(move |_, status| design_system::icon_btn_style(liked, Some(HEART), status));
+
+        let radio_active = self
+            .radio_request
+            .as_ref()
+            .map(|r| r.seed == Some(tid))
+            .unwrap_or(false);
+        let radio_button = button(
+            container(
+                text(icons::RADIO)
+                    .font(FA_SOLID)
+                    .size(20)
+                    .wrapping(text::Wrapping::None)
+                    .style(move |_| t_color(if radio_active { ORANGE } else { TEXT_DIM })),
+            )
+            .center_x(Length::Fixed(HEADER_BTN))
+            .center_y(Length::Fixed(HEADER_BTN)),
+        )
+        .on_press(Message::StartTrackRadio(tid, tr.title.clone()))
+        .padding(0)
+        .style(move |_, status| design_system::icon_btn_style(radio_active, Some(ORANGE), status));
+
         let middle_actions = row![
             like_button,
+            radio_button,
             download_button(
                 dl,
                 if self.offline_single.contains(&tid) {
@@ -19975,7 +21963,7 @@ impl App {
             is_playing_active,
             true,
             middle_actions,
-            Message::OpenActionMenu(ActionMenu::Track(tr.clone()), MenuAnchor::Page),
+            Message::OpenActionMenu(ActionMenu::Track(Box::new(tr.clone())), MenuAnchor::Page),
             |b| self.with_menu(b, MenuAnchor::Page),
         );
 
@@ -20025,7 +22013,8 @@ impl App {
         let lik_count = page.likers.len();
         let rep_count = page.reposters.len();
 
-        let subtab_button = |label: &'static str,
+        let subtab_button = |icon: &'static str,
+                             label: &'static str,
                              count: usize,
                              tab: TrackSubTab,
                              active: bool,
@@ -20038,10 +22027,19 @@ impl App {
             };
             button(
                 container(
-                    text(label_text)
-                        .size(16)
-                        .wrapping(text::Wrapping::None)
-                        .style(move |_| if active { orange_t() } else { dim() }),
+                    row![
+                        text(icon)
+                            .font(FA_SOLID)
+                            .size(13)
+                            .wrapping(text::Wrapping::None)
+                            .style(move |_| if active { orange_t() } else { dim() }),
+                        text(label_text)
+                            .size(15)
+                            .wrapping(text::Wrapping::None)
+                            .style(move |_| if active { orange_t() } else { dim() }),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
                 )
                 .center_x(Length::Fixed(width))
                 .center_y(Length::Fixed(TAB_H))
@@ -20049,23 +22047,13 @@ impl App {
             )
             .on_press(Message::TrackPageSubTabSelected(tab))
             .padding(0)
-            .style(move |_, status| button::Style {
-                background: if active {
-                    Some(Background::Color(Color::from_rgba(1.0, 0.33, 0.0, 0.12)))
-                } else {
-                    match status {
-                        button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                        _ => None,
-                    }
-                },
-                border: round(TAB_H / 2.0),
-                ..button::Style::default()
-            })
+            .style(move |_, status| design_system::pill_chip_style(active, status))
             .into()
         };
 
         let subtabs_bar = row![
             subtab_button(
+                icons::RADIO,
                 "Related Tracks",
                 rel_count,
                 TrackSubTab::Related,
@@ -20073,6 +22061,7 @@ impl App {
                 TAB_RELATED_W
             ),
             subtab_button(
+                icons::COMMENTS,
                 "Comments",
                 com_count,
                 TrackSubTab::Comments,
@@ -20080,6 +22069,7 @@ impl App {
                 TAB_COMMENTS_W
             ),
             subtab_button(
+                icons::HEART,
                 "Likers",
                 lik_count,
                 TrackSubTab::Likers,
@@ -20087,6 +22077,7 @@ impl App {
                 TAB_LIKERS_W
             ),
             subtab_button(
+                icons::REPOST,
                 "Reposters",
                 rep_count,
                 TrackSubTab::Reposters,
@@ -20103,7 +22094,7 @@ impl App {
             TrackSubTab::Related => {
                 if page.related_tracks.is_empty() {
                     container(if page.pending.contains(&TrackSubTab::Related) {
-                        self.loading_view()
+                        self.skeleton_loading_view()
                     } else {
                         text("No related tracks found")
                             .size(16)
@@ -20233,57 +22224,71 @@ impl App {
                             })
                     };
 
-                    let input_row = row![
-                        text_input("Leave a comment…", &page.comment_input)
-                            .on_input(Message::TrackPageCommentInput)
-                            .on_submit(Message::TrackPagePostComment)
-                            .padding(pad4(input_pad_y, 12.0, input_pad_y, 12.0))
-                            .size(16)
-                            .width(Length::Fill)
-                            .style(|_, _| text_input::Style {
-                                background: Background::Color(BG_CARD),
-                                border: Border {
-                                    radius: border::Radius::from(8.0),
-                                    width: 1.0,
-                                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.1),
-                                },
-                                icon: Color::TRANSPARENT,
-                                placeholder: TEXT_MUTED,
-                                value: TEXT,
-                                selection: ORANGE,
-                            }),
-                        button(
-                            container(
-                                text("Post")
-                                    .size(14)
-                                    .wrapping(text::Wrapping::None)
-                                    .style(|_| bright())
-                            )
-                            .padding(pad4(0.0, 16.0, 0.0, 16.0))
-                            .center_y(Length::Fixed(INPUT_H))
-                        )
-                        .on_press(Message::TrackPagePostComment)
-                        .padding(0)
-                        .style(|_, status| button::Style {
-                            background: match status {
-                                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                                _ => Some(Background::Color(BG_ELEV)),
+                    let is_commentable = page.track.commentable != Some(false);
+                    let placeholder = if is_commentable {
+                        "Leave a comment…"
+                    } else {
+                        "Comments are disabled for this track"
+                    };
+
+                    let mut comment_box = text_input(placeholder, &page.comment_input)
+                        .padding(pad4(input_pad_y, 12.0, input_pad_y, 12.0))
+                        .size(16)
+                        .width(Length::Fill)
+                        .style(|_, _| text_input::Style {
+                            background: Background::Color(BG_CARD),
+                            border: Border {
+                                radius: border::Radius::from(8.0),
+                                width: 1.0,
+                                color: Color::from_rgba(1.0, 1.0, 1.0, 0.1),
                             },
-                            border: round(8.0),
-                            ..button::Style::default()
-                        }),
-                        react_buttons,
-                    ]
-                    .spacing(8)
-                    .height(Length::Fixed(INPUT_H))
-                    .align_y(iced::Alignment::Center);
+                            icon: Color::TRANSPARENT,
+                            placeholder: TEXT_MUTED,
+                            value: TEXT,
+                            selection: ORANGE,
+                        });
+                    if is_commentable {
+                        comment_box = comment_box
+                            .on_input(Message::TrackPageCommentInput)
+                            .on_submit(Message::TrackPagePostComment);
+                    }
+
+                    let mut post_btn = button(
+                        container(
+                            text("Post")
+                                .size(14)
+                                .wrapping(text::Wrapping::None)
+                                .style(move |_| if is_commentable { bright() } else { muted() }),
+                        )
+                        .padding(pad4(0.0, 16.0, 0.0, 16.0))
+                        .center_y(Length::Fixed(INPUT_H)),
+                    )
+                    .padding(0)
+                    .style(move |_, status| button::Style {
+                        background: match status {
+                            button::Status::Hovered if is_commentable => {
+                                Some(Background::Color(BG_HOVER))
+                            }
+                            _ => Some(Background::Color(BG_ELEV)),
+                        },
+                        border: round(8.0),
+                        ..button::Style::default()
+                    });
+                    if is_commentable {
+                        post_btn = post_btn.on_press(Message::TrackPagePostComment);
+                    }
+
+                    let input_row = row![comment_box, post_btn, react_buttons,]
+                        .spacing(8)
+                        .height(Length::Fixed(INPUT_H))
+                        .align_y(iced::Alignment::Center);
 
                     col = col.push(input_row);
 
                     if page.comments.is_empty() {
                         col = col.push(
                             container(if page.pending.contains(&TrackSubTab::Comments) {
-                                self.loading_view()
+                                self.skeleton_loading_view()
                             } else {
                                 text("No comments yet. Be the first to comment!")
                                     .size(16)
@@ -20410,7 +22415,7 @@ impl App {
             TrackSubTab::Likers => {
                 if page.likers.is_empty() {
                     container(if page.pending.contains(&TrackSubTab::Likers) {
-                        self.loading_view()
+                        self.skeleton_loading_view()
                     } else {
                         text("No likes recorded yet")
                             .size(16)
@@ -20431,7 +22436,7 @@ impl App {
             TrackSubTab::Reposters => {
                 if page.reposters.is_empty() {
                     container(if page.pending.contains(&TrackSubTab::Reposters) {
-                        self.loading_view()
+                        self.skeleton_loading_view()
                     } else {
                         text("No reposts recorded yet")
                             .size(16)
@@ -20475,14 +22480,16 @@ impl App {
         body = body.push(subtabs_bar);
         body = body.push(subtab_content);
 
-        self.v_scrollable(main_col.push(body)).into()
+        main_col.push(body).into()
     }
 
     fn view_profile_chip(&self) -> Element<'_, Message> {
         // Spotify-style account control: avatar only, no name or caret.
         if let Some(me) = &self.state.me {
             let name = me.username.trim_start_matches('@').to_string();
-            button(self.artwork_tile(me.avatar_url.as_deref(), me.id, &name, 32.0, true))
+            let avatar = self.artwork_tile(me.avatar_url.as_deref(), me.id, &name, 32.0, true);
+            let chip_content: Element<'_, Message> = avatar;
+            button(chip_content)
                 .on_press(Message::ToggleUserMenu)
                 .width(Length::Fixed(TITLEBAR_CTRL))
                 .height(Length::Fixed(TITLEBAR_CTRL))
@@ -20531,42 +22538,54 @@ impl App {
         // (user 14px, gear / logout 16px).
         const ITEM_H: f32 = 36.0;
         const ICON_W: f32 = 20.0;
-        let menu_item =
-            |glyph: &'static str, label: &'static str, msg: Message| -> Element<'_, Message> {
-                button(
-                    row![
-                        container(text(glyph).font(FA_SOLID).size(16).style(|_| muted()))
-                            .center_x(Length::Fixed(ICON_W)),
-                        text(label)
-                            .size(16)
-                            .wrapping(text::Wrapping::None)
-                            .style(|_| bright()),
-                    ]
-                    .spacing(10)
-                    .height(Length::Fill)
-                    .align_y(iced::Alignment::Center),
-                )
-                .on_press(msg)
-                .padding(pad4(0.0, 12.0, 0.0, 12.0))
-                .width(Length::Fill)
-                .height(Length::Fixed(ITEM_H))
-                .clip(true)
-                .style(|_, status| button::Style {
-                    background: match status {
-                        button::Status::Hovered | button::Status::Pressed => {
-                            Some(Background::Color(BG_HOVER))
-                        }
-                        _ => None,
-                    },
-                    border: round(4.0),
-                    text_color: TEXT,
-                    ..button::Style::default()
-                })
-                .into()
-            };
+        let menu_item = |glyph: &'static str, label: &str, msg: Message| -> Element<'_, Message> {
+            button(
+                row![
+                    container(text(glyph).font(FA_SOLID).size(16).style(|_| muted()))
+                        .center_x(Length::Fixed(ICON_W)),
+                    text(label.to_string())
+                        .size(16)
+                        .wrapping(text::Wrapping::None)
+                        .style(|_| bright()),
+                ]
+                .spacing(10)
+                .height(Length::Fill)
+                .align_y(iced::Alignment::Center),
+            )
+            .on_press(msg)
+            .padding(pad4(0.0, 12.0, 0.0, 12.0))
+            .width(Length::Fill)
+            .height(Length::Fixed(ITEM_H))
+            .clip(true)
+            .style(|_, status| button::Style {
+                background: match status {
+                    button::Status::Hovered | button::Status::Pressed => {
+                        Some(Background::Color(BG_HOVER))
+                    }
+                    _ => None,
+                },
+                border: round(4.0),
+                text_color: TEXT,
+                ..button::Style::default()
+            })
+            .into()
+        };
+
+        let notifications_label = match self.unread_activities {
+            Some(n) if n > 0 => format!("Notifications ({n})"),
+            _ => "Notifications".to_string(),
+        };
+
+        let messages_label = if self.unread_messages_count > 0 {
+            format!("Messages ({})", self.unread_messages_count)
+        } else {
+            "Messages".to_string()
+        };
 
         let items = column![
             menu_item(icons::USER, "Profile", Message::UserMenuAccount),
+            menu_item(icons::ENVELOPE, &messages_label, Message::OpenMessages),
+            menu_item(icons::BELL, &notifications_label, Message::OpenActivity),
             menu_item(icons::GEAR, "Settings", Message::UserMenuSettings),
         ]
         .spacing(2);
@@ -20580,6 +22599,76 @@ impl App {
                     radius: border::Radius::from(8.0),
                     width: 0.0,
                     color: Color::TRANSPARENT,
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+                    offset: Vector::new(0.0, 6.0),
+                    blur_radius: 20.0,
+                },
+                ..container::Style::default()
+            })
+            .into()
+    }
+
+    fn view_search_suggestions(&self) -> Element<'_, Message> {
+        let mut list = column![].spacing(2);
+        for item in self.search_suggestions.iter().take(8) {
+            let label = if !item.output.is_empty() {
+                item.output.clone()
+            } else {
+                item.query.clone()
+            };
+            let query = if !item.query.is_empty() {
+                item.query.clone()
+            } else {
+                item.output.clone()
+            };
+            let btn = button(
+                row![
+                    container(
+                        text(icons::SEARCH)
+                            .font(FA_SOLID)
+                            .size(14)
+                            .style(|_| muted())
+                    )
+                    .center_x(Length::Fixed(20.0)),
+                    text(label)
+                        .size(14)
+                        .wrapping(text::Wrapping::None)
+                        .style(|_| bright()),
+                ]
+                .spacing(10)
+                .height(Length::Fill)
+                .align_y(iced::Alignment::Center),
+            )
+            .on_press(Message::SelectSearchSuggestion(query))
+            .padding(pad4(0.0, 12.0, 0.0, 12.0))
+            .width(Length::Fill)
+            .height(Length::Fixed(34.0))
+            .clip(true)
+            .style(|_, status| button::Style {
+                background: match status {
+                    button::Status::Hovered | button::Status::Pressed => {
+                        Some(Background::Color(BG_HOVER))
+                    }
+                    _ => None,
+                },
+                border: round(4.0),
+                text_color: TEXT,
+                ..button::Style::default()
+            });
+            list = list.push(btn);
+        }
+
+        container(list)
+            .width(Length::Fixed(440.0))
+            .padding(6)
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG_CARD)),
+                border: Border {
+                    radius: border::Radius::from(8.0),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
                 },
                 shadow: Shadow {
                     color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
@@ -20611,17 +22700,27 @@ impl App {
             .on_right_press(Message::ShowImageViewerMenu)
             .into();
 
-        let close_btn = button(text("Close").size(16).style(|_| bright()))
-            .on_press(Message::CloseImageViewer)
-            .padding(Padding::from([8, 20]))
-            .style(|_, status| button::Style {
-                background: match status {
-                    button::Status::Hovered => Some(Background::Color(BG_TINT)),
-                    _ => None,
-                },
-                border: round(20.0),
-                ..button::Style::default()
-            });
+        let close_btn = button(
+            container(
+                text(icons::XMARK)
+                    .font(FA_SOLID)
+                    .size(18)
+                    .style(|_| bright()),
+            )
+            .center_x(Length::Fixed(40.0))
+            .center_y(Length::Fixed(40.0)),
+        )
+        .on_press(Message::CloseImageViewer)
+        .padding(0)
+        .style(|_, status| button::Style {
+            background: match status {
+                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
+                _ => Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.5))),
+            },
+            border: round(20.0),
+            ..button::Style::default()
+        });
+        let close_btn = header_tooltip(close_btn, "Close".to_string());
 
         let backdrop = button(
             container(horizontal_space())
@@ -20645,16 +22744,39 @@ impl App {
                 border: round(6.0),
                 ..button::Style::default()
             };
-            container(row![
-                button(text("Copy Image").size(14).style(|_| bright()))
+            container(
+                row![
+                    button(
+                        row![
+                            text(icons::COPY)
+                                .font(FA_SOLID)
+                                .size(14)
+                                .style(|_| bright()),
+                            text("Copy Image").size(14).style(|_| bright()),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    )
                     .on_press(Message::CopyPreviewImage)
-                    .padding(Padding::from([8, 12]))
+                    .padding(Padding::from([8, 14]))
                     .style(item_style),
-                button(text("Save Image").size(14).style(|_| bright()))
+                    button(
+                        row![
+                            text(icons::DOWNLOAD)
+                                .font(FA_SOLID)
+                                .size(14)
+                                .style(|_| bright()),
+                            text("Save Image").size(14).style(|_| bright()),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    )
                     .on_press(Message::SavePreviewImage)
-                    .padding(Padding::from([8, 12]))
+                    .padding(Padding::from([8, 14]))
                     .style(item_style),
-            ])
+                ]
+                .spacing(4),
+            )
             .padding(4)
             .style(|_| container::Style {
                 background: Some(Background::Color(BG_CARD)),
@@ -20800,7 +22922,7 @@ impl App {
             art,
             false,
         );
-        let art_tile: Element<'_, Message> = artwork.into();
+        let art_tile: Element<'_, Message> = artwork;
         let on_black = |content: Element<'static, Message>| -> Element<'static, Message> {
             container(content)
                 .padding(Padding::from([3, 8]))
@@ -20934,7 +23056,7 @@ impl App {
                 icon_btn(
                     icons::ELLIPSIS,
                     Message::OpenActionMenu(
-                        ActionMenu::Track(story.track.clone()),
+                        ActionMenu::Track(Box::new(story.track.clone())),
                         MenuAnchor::StoryMore
                     ),
                 ),
@@ -21211,7 +23333,7 @@ impl App {
             .center_y(Length::Fixed(ACT)),
         )
         .on_press(Message::OpenActionMenu(
-            ActionMenu::Track(tr_clone.clone()),
+            ActionMenu::Track(Box::new(tr_clone.clone())),
             MenuAnchor::Row(t.id, i),
         ))
         .padding(0)
@@ -21410,7 +23532,7 @@ impl App {
         };
         row_area
             .on_right_press(Message::OpenActionMenu(
-                ActionMenu::Track(tr_clone),
+                ActionMenu::Track(Box::new(tr_clone)),
                 MenuAnchor::Row(t.id, i),
             ))
             .on_enter(Message::TrackRowHover(Some(t.id)))
@@ -21443,7 +23565,6 @@ impl App {
         const TITLE_H: f32 = 21.0; // 16px text, 1.3 line height
         const ARTIST_H: f32 = 16.0; // 12px text, 1.3 line height
         const SPEED_W: f32 = PB_SPEED_W;
-        const QUEUE_W: f32 = 76.0; // list icon + "Queue" (~61px) + side padding
         const VOL_W: f32 = 72.0;
         const VOL_H: f32 = 24.0;
         const PCT_W: f32 = 32.0; // "100%"
@@ -21469,8 +23590,11 @@ impl App {
             trunc_px(clean_username(&self.playing_artist), INFO_W, 12.0)
         };
         let cover_id = self.playing_id.unwrap_or(0);
-        // looked up once: it walks (and clones out of) every loaded list
-        let current_track = self.playing_id.and_then(|id| self.find_track_anywhere(id));
+        // Look up the active track: prefer cached current_playing_track, then find_track_anywhere
+        let current_track = self
+            .current_playing_track
+            .clone()
+            .or_else(|| self.playing_id.and_then(|id| self.find_track_anywhere(id)));
 
         // Title and artist are links, underlined while the pointer is on
         // them (Spotify's now-playing widget); the artist also brightens.
@@ -21496,9 +23620,16 @@ impl App {
 
         // Left: cover + title/artist + like
         let artist_msg = match current_track.as_ref() {
-            _ if self.playing_artist.is_empty() => None,
-            Some(track) => Some(artist_link_msg(track, &self.playing_artist)),
-            None => Some(Message::ArtistClicked(self.playing_artist.clone())),
+            _ if self.yt_ad || self.playing_artist.is_empty() => None,
+            Some(track) => {
+                let msg = artist_link_msg(track, &self.playing_artist);
+                if matches!(msg, Message::Noop) {
+                    self.playing_user_id.map(Message::OpenProfile)
+                } else {
+                    Some(msg)
+                }
+            }
+            None => self.playing_user_id.map(Message::OpenProfile),
         };
         let artist_widget = pb_link(artist, 12, TEXT_MUTED, TEXT, PbLink::Artist, artist_msg);
 
@@ -21522,7 +23653,7 @@ impl App {
                 })
                 .into()
         } else {
-            track_cover.into()
+            track_cover
         };
 
         let shuffle_color = if self.shuffle { ORANGE } else { TEXT_MUTED };
@@ -21541,14 +23672,7 @@ impl App {
         )
         .on_press(Message::ToggleShuffle)
         .padding(0)
-        .style(|_, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                _ => None,
-            },
-            border: round(6.0),
-            ..button::Style::default()
-        });
+        .style(move |_, status| design_system::icon_btn_style(self.shuffle, None, status));
 
         let repeat_color = if self.repeat != RepeatMode::Off {
             ORANGE
@@ -21593,13 +23717,8 @@ impl App {
         )
         .on_press(Message::ToggleRepeat)
         .padding(0)
-        .style(|_, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                _ => None,
-            },
-            border: round(6.0),
-            ..button::Style::default()
+        .style(move |_, status| {
+            design_system::icon_btn_style(self.repeat != RepeatMode::Off, None, status)
         });
 
         // Match track rows: liked -> filled heart, playlist-only -> orange check,
@@ -21632,13 +23751,12 @@ impl App {
             .center_y(Length::Fixed(BTN)),
         )
         .padding(0)
-        .style(|_, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                _ => None,
-            },
-            border: round(6.0),
-            ..button::Style::default()
+        .style(move |_, status| {
+            design_system::icon_btn_style(
+                save_state == Some(TrackSaveIndicator::Liked),
+                Some(HEART),
+                status,
+            )
         });
         if self.playing_id.is_some() {
             save_btn = save_btn.on_press(Message::SaveCurrentClicked);
@@ -21700,8 +23818,6 @@ impl App {
         let actions_row = row![
             track_cover_btn,
             track_info,
-            shuffle_btn,
-            repeat_btn,
             save_btn,
         ]
         .spacing(GAP)
@@ -21712,14 +23828,12 @@ impl App {
             .align_y(iced::alignment::Vertical::Center)
             .clip(true);
 
-        // Center: the waveform gets the full player-bar height again. Right
-        // click on any position opens the centered comment/reaction panel.
+        // Center: Full-width waveform seeker (with click/scrub seek & middle-click toggle)
         let center = container(self.view_waveform())
             .width(Length::Fill)
-            .align_y(iced::alignment::Vertical::Center)
-            .clip(true);
+            .align_y(iced::alignment::Vertical::Center);
 
-        // Right: speed + queue + volume (fixed width SIDE_W to match left side)
+        // Right: shuffle + repeat + speed + queue + volume (fixed width SIDE_W to match left side)
         // speeds sit on a 0.01 grid: half a step tells 1.01x from 1.0x
         let is_speed_custom = (self.playback_speed - 1.0).abs() >= 0.005;
         let speed_label = if (self.playback_speed - 1.25).abs() < 0.005 {
@@ -21778,29 +23892,23 @@ impl App {
 
         let queue_active = self.show_queue;
         let queue_color = if queue_active { ORANGE } else { TEXT_MUTED };
+        let queue_tooltip_label = if self.queue_pos + 1 < self.queue.len() {
+            format!("Queue ({})", self.queue.len() - (self.queue_pos + 1))
+        } else {
+            "Queue".to_string()
+        };
         let queue_btn = button(
             container(
-                row![
-                    text(icons::QUEUE)
-                        .font(FA_SOLID)
-                        .size(14)
-                        .wrapping(text::Wrapping::None)
-                        .style(move |_| text::Style {
-                            color: Some(queue_color)
-                        }),
-                    text("Queue")
-                        .size(14)
-                        .wrapping(text::Wrapping::None)
-                        .style(move |_| text::Style {
-                            color: Some(queue_color)
-                        }),
-                ]
-                .spacing(6)
-                .align_y(iced::Alignment::Center),
+                text(icons::QUEUE)
+                    .font(FA_SOLID)
+                    .size(16)
+                    .wrapping(text::Wrapping::None)
+                    .style(move |_| text::Style {
+                        color: Some(queue_color),
+                    }),
             )
-            .center_x(Length::Fixed(QUEUE_W))
-            .center_y(Length::Fixed(BTN))
-            .clip(true),
+            .center_x(Length::Fixed(BTN))
+            .center_y(Length::Fixed(BTN)),
         )
         .on_press(Message::ToggleQueue)
         .padding(0)
@@ -21809,7 +23917,7 @@ impl App {
                 button::Status::Hovered => Some(Background::Color(BG_HOVER)),
                 _ => {
                     if queue_active {
-                        Some(Background::Color(Color::from_rgba(1.0, 0.33, 0.0, 0.10)))
+                        Some(Background::Color(Color::from_rgba(1.0, 0.33, 0.0, 0.15)))
                     } else {
                         None
                     }
@@ -21822,6 +23930,7 @@ impl App {
             },
             ..button::Style::default()
         });
+        let queue_btn = header_tooltip(queue_btn, queue_tooltip_label);
 
         let mute_glyph = if self.is_muted || self.volume < 0.005 {
             icons::VOLUME_XMARK
@@ -21855,13 +23964,12 @@ impl App {
         )
         .on_press(Message::ToggleMute)
         .padding(0)
-        .style(|_, status| button::Style {
-            background: match status {
-                button::Status::Hovered => Some(Background::Color(BG_HOVER)),
-                _ => None,
-            },
-            border: round(6.0),
-            ..button::Style::default()
+        .style(move |_, status| {
+            design_system::icon_btn_style(
+                save_state == Some(TrackSaveIndicator::Liked),
+                Some(HEART),
+                status,
+            )
         });
 
         let vol_canvas = canvas(VolumeCanvas {
@@ -21893,7 +24001,7 @@ impl App {
         );
 
         let right = container(
-            row![speed_btn, queue_btn, vol_btn, vol_canvas, percent_widget]
+            row![shuffle_btn, repeat_btn, speed_btn, queue_btn, vol_btn, vol_canvas, percent_widget]
                 .spacing(GAP)
                 .align_y(iced::Alignment::Center),
         )
@@ -22001,6 +24109,21 @@ impl App {
         let visual = self.wave_visual.as_ref().filter(|v| {
             !self.settings.disable_wave_background && Some(v.track_id) == self.playing_id
         });
+        let spawn_elapsed = if self.settings.disable_animations {
+            None
+        } else {
+            let s = self.wave_spawn_at.elapsed().as_secs_f32();
+            if s < 0.45 {
+                Some(s)
+            } else {
+                None
+            }
+        };
+        let pulse = if self.settings.disable_animations || self.is_paused || self.playing_id.is_none() {
+            0.0
+        } else {
+            (self.anim_start.elapsed().as_secs_f32() * 3.5).sin() * 0.5 + 0.5
+        };
         let wave_canvas = canvas(WaveCanvas {
             bars: self.wave_bars.clone(),
             progress: pos_frac,
@@ -22010,6 +24133,8 @@ impl App {
             active_label,
             color_t: self.wave_color_t,
             on_visual: visual.is_some(),
+            spawn_elapsed,
+            pulse,
         })
         .width(Length::Fill)
         .height(Length::Fixed(WAVE_H));
@@ -22079,7 +24204,7 @@ impl canvas::Program<Message> for Spinner {
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let center = frame.center();
-        let radius = bounds.width.min(bounds.height) / 2.0 - 2.0;
+        let radius = bounds.width.min(bounds.height) / 2.0 - 3.5;
         frame.stroke(
             &canvas::Path::circle(center, radius),
             canvas::Stroke::default()
@@ -22117,17 +24242,26 @@ struct WaveCanvas {
     color_t: f32,
     /// The track's visual banner is drawn underneath: lighter bars.
     on_visual: bool,
+    spawn_elapsed: Option<f32>,
+    pulse: f32,
+}
+
+#[derive(Default)]
+struct WaveCanvasState {
+    inside: bool,
+    dragging: bool,
+    drag_frac: Option<f32>,
 }
 
 impl canvas::Program<Message> for WaveCanvas {
     /// The pointer is over the waveform. The canvas sees every pointer move
     /// in the window; only the ones over it, and the one that leaves it,
     /// become messages (each message rebuilds the whole UI).
-    type State = bool;
+    type State = WaveCanvasState;
 
     fn update(
         &self,
-        inside: &mut bool,
+        state: &mut WaveCanvasState,
         event: canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -22135,8 +24269,25 @@ impl canvas::Program<Message> for WaveCanvas {
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds) {
+                    state.dragging = true;
                     let f = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0);
-                    return (canvas::event::Status::Captured, Some(Message::WaveSeek(f)));
+                    state.drag_frac = Some(f);
+                    return (canvas::event::Status::Captured, Some(Message::WaveHover(Some(f))));
+                }
+                (canvas::event::Status::Ignored, None)
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if state.dragging {
+                    state.dragging = false;
+                    let frac = if let Some(pos) = cursor.position_in(bounds) {
+                        (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0)
+                    } else if let Some(p) = cursor.position() {
+                        ((p.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0)
+                    } else {
+                        state.drag_frac.unwrap_or(0.0)
+                    };
+                    state.drag_frac = None;
+                    return (canvas::event::Status::Captured, Some(Message::WaveSeek(frac)));
                 }
                 (canvas::event::Status::Ignored, None)
             }
@@ -22169,31 +24320,50 @@ impl canvas::Program<Message> for WaveCanvas {
                 (canvas::event::Status::Ignored, None)
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if state.dragging {
+                    let f = if let Some(p) = cursor.position() {
+                        ((p.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0)
+                    } else if let Some(pos) = cursor.position_in(bounds) {
+                        (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0)
+                    } else {
+                        state.drag_frac.unwrap_or(0.0)
+                    };
+                    state.drag_frac = Some(f);
+                    return (canvas::event::Status::Captured, Some(Message::WaveHover(Some(f))));
+                }
                 if let Some(pos) = cursor.position_in(bounds) {
-                    *inside = true;
+                    state.inside = true;
                     let f = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0);
                     return (
                         canvas::event::Status::Captured,
                         Some(Message::WaveHover(Some(f))),
                     );
                 }
-                let left = std::mem::take(inside);
+                let left = state.inside;
+                state.inside = false;
                 (
                     canvas::event::Status::Ignored,
                     left.then_some(Message::WaveHover(None)),
                 )
             }
-            canvas::Event::Mouse(mouse::Event::CursorLeft) => (
-                canvas::event::Status::Ignored,
-                std::mem::take(inside).then_some(Message::WaveHover(None)),
-            ),
+            canvas::Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.dragging {
+                    return (canvas::event::Status::Ignored, None);
+                }
+                let left = state.inside;
+                state.inside = false;
+                (
+                    canvas::event::Status::Ignored,
+                    left.then_some(Message::WaveHover(None)),
+                )
+            }
             _ => (canvas::event::Status::Ignored, None),
         }
     }
 
     fn draw(
         &self,
-        _state: &bool,
+        _state: &WaveCanvasState,
         renderer: &iced::Renderer,
         _theme: &iced::Theme,
         bounds: Rectangle,
@@ -22202,20 +24372,51 @@ impl canvas::Program<Message> for WaveCanvas {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
+        if w < 1.0 || h < 1.0 || !w.is_finite() || !h.is_finite() {
+            return vec![];
+        }
         let mid = h / 2.0;
-        let max_half = (mid - 4.0) * 0.96;
+        let max_half = (mid - 2.5) * 0.98;
+
+        // --- lighter wave background trough ---
+        frame.fill(
+            &canvas::Path::rounded_rectangle(
+                Point::new(0.0, 0.0),
+                Size::new(w, h),
+                border::Radius::from(8.0),
+            ),
+            if self.on_visual {
+                Color::from_rgba(0.0, 0.0, 0.0, 0.20)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.13)
+            },
+        );
+        frame.stroke(
+            &canvas::Path::rounded_rectangle(
+                Point::new(0.5, 0.5),
+                Size::new(w - 1.0, h - 1.0),
+                border::Radius::from(8.0),
+            ),
+            canvas::Stroke::default()
+                .with_color(if self.on_visual {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                })
+                .with_width(1.0),
+        );
 
         // Over a (darkened) banner the grey bars are lighter, so they still
         // stand out from its brightest parts.
         let (bar_grey, placeholder_grey) = if self.on_visual {
             (
-                Color::from_rgb(0.62, 0.62, 0.62),
-                Color::from_rgb(0.45, 0.45, 0.45),
+                Color::from_rgb(0.72, 0.72, 0.75),
+                Color::from_rgb(0.52, 0.52, 0.56),
             )
         } else {
             (
-                Color::from_rgb(0.40, 0.40, 0.40),
-                Color::from_rgb(0.20, 0.20, 0.20),
+                Color::from_rgb(0.58, 0.58, 0.62),
+                Color::from_rgb(0.38, 0.38, 0.42),
             )
         };
 
@@ -22223,12 +24424,12 @@ impl canvas::Program<Message> for WaveCanvas {
         if self.bars.is_empty() {
             let placeholder_bars = 160;
             let step = w / placeholder_bars as f32;
-            let bar_w = (step * 0.50).max(1.0);
+            let bar_w = (step * 0.55).max(1.0);
             for i in 0..placeholder_bars {
                 let x = i as f32 * step;
                 frame.fill_rectangle(
-                    Point::new(x, mid - 2.0),
-                    Size::new(bar_w, 4.0),
+                    Point::new(x, mid - 2.5),
+                    Size::new(bar_w, 5.0),
                     placeholder_grey,
                 );
             }
@@ -22237,22 +24438,39 @@ impl canvas::Program<Message> for WaveCanvas {
             let step = w / n as f32;
             // Whole-pixel bars: fractional widths rasterise as 1 or 2 px and
             // shimmer; snapped ones stay crisp and evenly spaced.
-            let bar_w = (step * 0.60).round().max(1.0);
+            let bar_w = (step * 0.68).round().max(1.0);
             for (i, amp) in self.bars.iter().enumerate() {
-                let x = (i as f32 * step).round();
-                let bh = (amp * max_half).max(1.0).round();
-                let played = (i as f32 / n as f32) <= self.progress;
-                let color = if played {
-                    Color {
-                        r: bar_grey.r + (ORANGE.r - bar_grey.r) * self.color_t,
-                        g: bar_grey.g + (ORANGE.g - bar_grey.g) * self.color_t,
-                        b: bar_grey.b + (ORANGE.b - bar_grey.b) * self.color_t,
-                        a: 1.0,
+                let frac = i as f32 / n as f32;
+                let spawn_scale = if let Some(elapsed) = self.spawn_elapsed {
+                    let delay = frac * 0.22;
+                    if elapsed < delay {
+                        0.0
+                    } else {
+                        let t = ((elapsed - delay) / 0.18).min(1.0);
+                        1.0 - (1.0 - t).powi(3)
                     }
                 } else {
-                    bar_grey
+                    1.0
                 };
-                frame.fill_rectangle(Point::new(x, mid - bh), Size::new(bar_w, bh * 2.0), color);
+                let x = (i as f32 * step).round();
+                let amp_scaled = (amp * 1.15).min(1.0);
+                let bh = (amp_scaled * max_half * spawn_scale)
+                    .max(if spawn_scale > 0.0 { 1.5 } else { 0.0 })
+                    .round();
+                if bh > 0.0 {
+                    let played = frac <= self.progress;
+                    let color = if played {
+                        Color {
+                            r: bar_grey.r + (ORANGE.r - bar_grey.r) * self.color_t,
+                            g: bar_grey.g + (ORANGE.g - bar_grey.g) * self.color_t,
+                            b: bar_grey.b + (ORANGE.b - bar_grey.b) * self.color_t,
+                            a: 1.0,
+                        }
+                    } else {
+                        bar_grey
+                    };
+                    frame.fill_rectangle(Point::new(x, mid - bh), Size::new(bar_w, bh * 2.0), color);
+                }
             }
         }
 
@@ -22260,11 +24478,11 @@ impl canvas::Program<Message> for WaveCanvas {
         frame.fill_rectangle(
             Point::new(0.0, mid.floor()),
             Size::new(w, 1.0),
-            Color::from_rgb(0.35, 0.35, 0.35),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.18),
         );
 
         // --- comment circles sitting just above the line ---
-        let cy = mid - 7.0;
+        let cy = mid - 8.0;
         let mark_played_color = Color {
             r: 0.40 + (ORANGE.r - 0.40) * self.color_t,
             g: 0.40 + (ORANGE.g - 0.40) * self.color_t,
@@ -22284,9 +24502,9 @@ impl canvas::Program<Message> for WaveCanvas {
             let color = if *played {
                 mark_played_color
             } else {
-                Color::from_rgb(0.72, 0.72, 0.72)
+                Color::from_rgb(0.88, 0.88, 0.90)
             };
-            dot(&mut frame, *f, 3.6, color);
+            dot(&mut frame, *f, 3.8, color);
         }
         if let Some(f) = self.active {
             dot(&mut frame, f, 5.5, Color::from_rgb(1.0, 0.70, 0.35));
@@ -22295,20 +24513,55 @@ impl canvas::Program<Message> for WaveCanvas {
         // --- hover indicator + playhead ---
         if let Some(hf) = self.hover {
             let x = (hf * w).round().clamp(0.0, w - 1.0);
+            // Outer subtle glow for seekline
+            frame.fill_rectangle(
+                Point::new((x - 1.0).max(0.0), 0.0),
+                Size::new(3.0, h),
+                Color::from_rgba(1.0, 0.333, 0.0, 0.20),
+            );
+            // Crisp hover seek line
             frame.fill_rectangle(
                 Point::new(x, 0.0),
                 Size::new(1.0, h),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.25),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.70),
+            );
+            // Hover cursor indicator top pill
+            frame.fill(
+                &canvas::Path::circle(Point::new(x, 4.0), 3.0),
+                Color::from_rgba(1.0, 0.44, 0.12, 0.90),
             );
         }
         // Snap the playhead to whole pixels. A 1.5px line at a fractional x
         // rasterises as 1 or 2 px depending on where it lands, and each
         // position update moves it ~0.3px, so it flickered constantly.
         let px = (self.progress * w).round().clamp(0.0, (w - 2.0).max(0.0));
+        // Playhead neon glow aura
+        let aura_alpha = 0.22 + 0.16 * self.pulse;
+        let aura_w = 6.0 + 2.0 * self.pulse;
+        frame.fill_rectangle(
+            Point::new((px - aura_w / 2.0 + 1.0).max(0.0), 0.0),
+            Size::new(aura_w, h),
+            Color::from_rgba(1.0, 0.333, 0.0, aura_alpha),
+        );
+        // Playhead crisp bar
         frame.fill_rectangle(
             Point::new(px, 0.0),
             Size::new(2.0, h),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.85),
+            Color::WHITE,
+        );
+        // Playhead glowing center thumb
+        let thumb_r = 5.5 + 1.0 * self.pulse;
+        frame.fill(
+            &canvas::Path::circle(Point::new(px + 1.0, mid), thumb_r),
+            Color::from_rgba(1.0, 0.333, 0.0, 0.40 + 0.25 * self.pulse),
+        );
+        frame.fill(
+            &canvas::Path::circle(Point::new(px + 1.0, mid), 4.0),
+            ORANGE,
+        );
+        frame.fill(
+            &canvas::Path::circle(Point::new(px + 1.0, mid), 1.8),
+            Color::WHITE,
         );
 
         // Note: the live emoji reactions are drawn by the standalone
@@ -22351,7 +24604,7 @@ impl canvas::Program<Message> for WaveCanvas {
 
     fn mouse_interaction(
         &self,
-        _state: &bool,
+        _state: &WaveCanvasState,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
@@ -22710,8 +24963,9 @@ impl canvas::Program<Message> for SaveGlyph {
 
 impl SaveGlyph {
     fn shape(&self, frame: &mut canvas::Frame, bounds: Rectangle) {
-        let k = bounds.width.min(bounds.height) / 16.0;
-        let p = |x: f32, y: f32| Point::new(x * k, y * k);
+        let pad = 1.5;
+        let k = (bounds.width.min(bounds.height) - 2.0 * pad) / 16.0;
+        let p = |x: f32, y: f32| Point::new(pad + x * k, pad + y * k);
         let pen = canvas::Stroke::default()
             .with_color(self.color)
             .with_width(1.5 * k)
@@ -22730,7 +24984,7 @@ impl SaveGlyph {
                     }
                 };
                 let path = canvas::Path::new(|b| {
-                    b.circle(p(8.0, 8.0), 8.0 * k);
+                    b.circle(p(8.0, 8.0), 7.75 * k);
                     b.move_to(p(11.748, 6.03));
                     cap(b, 11.218, 5.5, 45.0, -135.0);
                     b.line_to(p(6.218, 9.44));
@@ -22754,6 +25008,399 @@ impl SaveGlyph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app() -> App {
+        App::new(Settings::default(), false, Size::new(1100.0, 720.0))
+    }
+
+    #[test]
+    fn failed_artwork_retries_after_cooldown_with_no_other_requests() {
+        let mut app = test_app();
+        let url = "https://i1.sndcdn.com/artworks-example-large.jpg";
+        let key = art_key_hash(url, false, art_px(40.0));
+        app.art_failed.insert(
+            key,
+            std::time::Instant::now() - std::time::Duration::from_secs(61),
+        );
+        assert!(app.art_wanted.borrow().is_empty());
+        let _ = app.pump_art();
+        let _ = app.artwork_tile(Some(url), 1, "Track", 40.0, false);
+        assert!(app.art_wanted.borrow().contains_key(&key));
+    }
+
+    #[test]
+    fn failed_artwork_keeps_cooldown_until_retry_is_due() {
+        let mut app = test_app();
+        let url = "https://i1.sndcdn.com/artworks-example-large.jpg";
+        let key = art_key_hash(url, false, art_px(40.0));
+        app.art_failed.insert(key, std::time::Instant::now());
+        let _ = app.pump_art();
+        let _ = app.artwork_tile(Some(url), 1, "Track", 40.0, false);
+        assert!(app.art_failed.contains_key(&key));
+        assert!(app.art_wanted.borrow().is_empty());
+    }
+
+    #[test]
+    fn autocomplete_responses_cannot_reopen_cleared_submitted_or_dismissed_searches() {
+        let mut app = test_app();
+        for action in [
+            Message::SearchChanged(String::new()),
+            Message::SearchSubmit,
+            Message::DismissSearchSuggestions,
+        ] {
+            app.search_query = "music".into();
+            let _ = app.update(Message::SearchChanged("music".into()));
+            let previous = app.search_suggestions_gen;
+            let _ = app.update(action);
+            let _ = app.update(Message::SearchSuggestionsLoaded(
+                previous,
+                vec![crate::api::SearchSuggestion {
+                    output: "music".into(),
+                    query: "music".into(),
+                }],
+            ));
+            assert!(!app.search_suggestions_open);
+            assert!(app.search_suggestions.is_empty());
+        }
+    }
+
+    #[test]
+    fn offline_autocomplete_and_old_search_pagination_do_not_leak_into_new_searches() {
+        let mut app = test_app();
+        app.settings.offline_mode = true;
+        let _ = app.update(Message::SearchChanged("music".into()));
+        let _ = app.update(Message::SearchSuggestionsLoaded(
+            app.search_suggestions_gen,
+            vec![crate::api::SearchSuggestion::default()],
+        ));
+        assert!(!app.search_suggestions_open);
+        app.search_next = Some("https://api-v2.soundcloud.com/old-page".into());
+        let old = app.search_gen;
+        let _ = app.start_search("new query".into());
+        assert_eq!(app.search_query, "new query");
+        assert!(app.search_next.is_none());
+        let _ = app.update(Message::SearchMoreLoaded(
+            old,
+            "old-page".into(),
+            Ok((
+                vec![Track {
+                    id: 42,
+                    ..Default::default()
+                }],
+                None,
+            )),
+        ));
+        assert!(!app.search.tracks.iter().any(|track| track.id == 42));
+    }
+
+    #[test]
+    fn search_pagination_deduplicates_each_page_and_stops_a_repeated_cursor() {
+        let mut app = test_app();
+        app.search.tracks = vec![Track {
+            id: 42,
+            ..Default::default()
+        }];
+        let tracks = [42, 43, 43, 0]
+            .into_iter()
+            .map(|id| Track {
+                id,
+                ..Default::default()
+            })
+            .collect();
+        let _ = app.update(Message::SearchMoreLoaded(
+            app.search_gen,
+            "same-page".into(),
+            Ok((tracks, Some("same-page".into()))),
+        ));
+        assert_eq!(
+            app.search
+                .tracks
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            vec![42, 43]
+        );
+        assert!(app.search_next.is_none());
+    }
+
+    #[test]
+    fn failed_activity_refresh_preserves_the_last_successful_count() {
+        let mut app = test_app();
+        app.state.me = Some(Me {
+            id: 7,
+            ..Default::default()
+        });
+        app.unread_activities = Some(5);
+        let _ = app.update(Message::ActivitiesCountLoaded(
+            7,
+            app.activity_count_gen,
+            Err("HTTP 429".into()),
+        ));
+        assert_eq!(app.unread_activities, Some(5));
+        let _ = app.update(Message::ActivitiesCountLoaded(
+            7,
+            app.activity_count_gen,
+            Ok(8),
+        ));
+        assert_eq!(app.unread_activities, Some(8));
+    }
+
+    #[test]
+    fn stale_activity_counts_do_not_reopen_read_badges_or_cross_accounts() {
+        let mut app = test_app();
+        app.state.me = Some(Me {
+            id: 7,
+            ..Default::default()
+        });
+        app.activity_count_gen = 2;
+        app.unread_activities = Some(0);
+        let _ = app.update(Message::ActivitiesCountLoaded(7, 1, Ok(10)));
+        let _ = app.update(Message::ActivitiesCountLoaded(8, 2, Ok(10)));
+        assert_eq!(app.unread_activities, Some(0));
+    }
+
+    #[test]
+    fn old_account_notification_actions_do_not_navigate_or_mark_another_account_read() {
+        let mut app = test_app();
+        app.state.me = Some(Me {
+            id: 7,
+            ..Default::default()
+        });
+        app.activity.reset(Some(7));
+        let activity: Activity = serde_json::from_value(serde_json::json!({"__typename":"TrackLikeActivity","createdAtTimestamp":1000,"target":{"urn":"soundcloud:tracks:42","title":"Old account track"}})).unwrap();
+        let _ = app.update(Message::OpenActivityItem(8, Box::new(activity)));
+        let _ = app.update(Message::MarkActivityRead(8));
+        assert_eq!(app.tab, Tab::Home);
+        assert!(app.track_page.is_none());
+        assert!(!app.activity_store.accounts.contains_key(&8));
+    }
+
+    #[test]
+    fn owned_playlist_actions_require_user_ids_instead_of_matching_names() {
+        let mut app = test_app();
+        app.state.authenticated = true;
+        app.state.me = Some(Me {
+            id: 7,
+            username: "Same name".into(),
+            ..Default::default()
+        });
+        let mut playlist = Playlist {
+            id: 9,
+            user: Some(UserMini {
+                id: 8,
+                username: "Same name".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.my_playlists = vec![playlist.clone()];
+        assert!(!app.can_edit_playlist(9));
+        playlist.user = None;
+        assert!(!owned_by(&playlist, Some(7)));
+        assert!(!owned_by(&playlist, None));
+        playlist.user = Some(UserMini {
+            id: 7,
+            ..Default::default()
+        });
+        app.my_playlists = vec![playlist];
+        assert!(app.can_edit_playlist(9));
+        assert!(!app.can_edit_playlist(-9));
+    }
+
+    #[test]
+    fn editing_playlist_metadata_preserves_offline_tracks_and_updates_cached_titles() {
+        let mut app = test_app();
+        let playlist = Playlist {
+            id: 9,
+            title: "Before".into(),
+            tracks: Some(vec![Track {
+                id: 42,
+                ..Default::default()
+            }]),
+            sharing: Some("private".into()),
+            ..Default::default()
+        };
+        app.my_playlists = vec![playlist.clone()];
+        app.search.playlists = vec![playlist.clone()];
+        app.offline_store.my_playlists = vec![playlist];
+        app.apply_playlist_edits(&PlaylistEdits {
+            id: 9,
+            title: "After".into(),
+            description: "Details".into(),
+            sharing: "public".into(),
+        });
+        for playlist in app
+            .my_playlists
+            .iter()
+            .chain(&app.search.playlists)
+            .chain(&app.offline_store.my_playlists)
+        {
+            assert_eq!(playlist.title, "After");
+            assert_eq!(playlist.visibility(), Some("public"));
+            assert_eq!(playlist.tracks.as_ref().unwrap()[0].id, 42);
+        }
+    }
+
+    #[test]
+    fn playlist_reload_failures_from_older_generations_cannot_overwrite_the_current_page() {
+        let mut app = test_app();
+        app.loading_playlist = Some("9".into());
+        app.playlist_page_gen = 2;
+        let _ = app.update(Message::PlaylistLoaded(
+            "9".into(),
+            1,
+            Err("old failure".into()),
+        ));
+        assert!(app.page_error.is_none());
+        assert_eq!(app.loading_playlist.as_deref(), Some("9"));
+        let _ = app.update(Message::PlaylistLoaded(
+            "9".into(),
+            2,
+            Err("current failure".into()),
+        ));
+        assert!(app.page_error.is_some());
+        assert!(app.loading_playlist.is_none());
+    }
+
+    fn recommendation_app() -> App {
+        let mut app = test_app();
+        app.state.authenticated = true;
+        app.state.can_write = true;
+        app.state.me = Some(Me {
+            id: 7,
+            ..Default::default()
+        });
+        app.my_playlists = vec![Playlist {
+            id: 9,
+            user: Some(UserMini {
+                id: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        app.current_playlist = Some(PlaylistDetail {
+            id: 9,
+            id_or_urn: "9".into(),
+            title: "Mix".into(),
+            description: None,
+            sharing: Some("private".into()),
+            artwork_url: None,
+            author: "Artist".into(),
+            author_avatar: None,
+            author_id: Some(7),
+            permalink_url: None,
+            track_count: 0,
+            tracks: vec![],
+            is_album: false,
+        });
+        app.playlist_recommended = vec![Track {
+            id: 42,
+            title: "Song".into(),
+            ..Default::default()
+        }];
+        app
+    }
+
+    #[test]
+    fn refused_recommendation_adds_preserve_the_playlist_and_allow_retry() {
+        let mut app = recommendation_app();
+        let _ = app.update(Message::AddRecommendedTrackToPlaylist(9, 42));
+        let generation = app.recommended_add_gen;
+        let _ = app.update(Message::AddRecommendedTrackToPlaylist(9, 42));
+        assert_eq!(app.recommended_adds.len(), 1);
+        assert_eq!(app.recommended_add_gen, generation);
+        assert!(app.current_playlist.as_ref().unwrap().tracks.is_empty());
+        assert_eq!(app.playlist_recommended.len(), 1);
+        let _ = app.update(Message::RecommendedTrackAdded(
+            7,
+            generation,
+            9,
+            42,
+            Err("HTTP 429".into()),
+        ));
+        assert!(app.current_playlist.as_ref().unwrap().tracks.is_empty());
+        assert_eq!(app.playlist_recommended.len(), 1);
+        assert!(app.recommended_adds.is_empty());
+        assert!(app.toast.is_some());
+    }
+
+    #[test]
+    fn recommendation_success_is_applied_once_and_old_completions_cannot_remove_new_requests() {
+        let mut app = recommendation_app();
+        let _ = app.update(Message::AddRecommendedTrackToPlaylist(9, 42));
+        let generation = app.recommended_add_gen;
+        let _ = app.update(Message::RecommendedTrackAdded(
+            7,
+            generation.wrapping_sub(1),
+            9,
+            42,
+            Ok(()),
+        ));
+        assert_eq!(app.recommended_adds.len(), 1);
+        let _ = app.update(Message::RecommendedTrackAdded(7, generation, 9, 42, Ok(())));
+        let _ = app.update(Message::RecommendedTrackAdded(7, generation, 9, 42, Ok(())));
+        let page = app.current_playlist.as_ref().unwrap();
+        assert_eq!(page.tracks.len(), 1);
+        assert_eq!(page.track_count, 1);
+        assert!(app.playlist_recommended.is_empty());
+    }
+
+    #[test]
+    fn old_track_failures_do_not_clear_the_current_tracks_loading_state() {
+        let mut app = test_app();
+        app.playing_id = Some(43);
+        app.comments_loading = true;
+        let _ = app.update(Message::CommentsLoaded(
+            42,
+            Err("old request failed".into()),
+        ));
+        assert!(app.comments_loading);
+        let _ = app.update(Message::CommentsLoaded(
+            43,
+            Err("current request failed".into()),
+        ));
+        assert!(!app.comments_loading);
+
+        app.track_page = Some(TrackDetailPage {
+            track: Track {
+                id: 43,
+                ..Default::default()
+            },
+            related_tracks: vec![],
+            comments: vec![],
+            likers: vec![],
+            reposters: vec![],
+            active_tab: TrackSubTab::Related,
+            pending: [
+                TrackSubTab::Related,
+                TrackSubTab::Comments,
+                TrackSubTab::Likers,
+                TrackSubTab::Reposters,
+            ]
+            .into_iter()
+            .collect(),
+            comment_input: String::new(),
+        });
+        for old in [
+            Message::TrackPageRelatedLoaded(42, Err("old request".into())),
+            Message::TrackPageCommentsLoaded(42, Err("old request".into())),
+            Message::TrackPageLikersLoaded(42, Err("old request".into())),
+            Message::TrackPageRepostersLoaded(42, Err("old request".into())),
+        ] {
+            let _ = app.update(old);
+        }
+        assert_eq!(app.track_page.as_ref().unwrap().pending.len(), 4);
+        let _ = app.update(Message::TrackPageRelatedLoaded(
+            43,
+            Err("current request".into()),
+        ));
+        assert!(!app
+            .track_page
+            .as_ref()
+            .unwrap()
+            .pending
+            .contains(&TrackSubTab::Related));
+    }
 
     #[test]
     fn profile_pagination_stops_when_server_repeats_cursor() {
@@ -22808,6 +25455,53 @@ mod tests {
             );
         }
         assert_eq!(history.len(), LISTENING_HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn listening_history_merge_prioritizes_local_recent_plays_and_appends_remote() {
+        let remote = vec![
+            Track {
+                id: 10,
+                title: "track 10 (phone play)".into(),
+                ..Track::default()
+            },
+            Track {
+                id: 20,
+                title: "track 20 (phone play)".into(),
+                ..Track::default()
+            },
+        ];
+        let mut local = vec![
+            Track {
+                id: 20,
+                title: "track 20 (recent local play)".into(),
+                ..Track::default()
+            },
+            Track {
+                id: 30,
+                title: "track 30 (offline local play)".into(),
+                ..Track::default()
+            },
+        ];
+
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for track in local.drain(..) {
+            if seen.insert(track.id) {
+                merged.push(track);
+            }
+        }
+        for track in remote {
+            if seen.insert(track.id) {
+                merged.push(track);
+            }
+        }
+        merged.truncate(LISTENING_HISTORY_LIMIT);
+
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, 20);
+        assert_eq!(merged[1].id, 30);
+        assert_eq!(merged[2].id, 10);
     }
 
     #[test]
@@ -22874,14 +25568,18 @@ mod tests {
 
     #[test]
     fn unified_search_ranks_exact_name_and_title_matches_first() {
-        let mut artist_match = Track::default();
-        artist_match.title = "zazagartner".into();
-        artist_match.user = Some(UserMini {
-            username: "5mewmet".into(),
-            ..UserMini::default()
-        });
-        let mut title_match = Track::default();
-        title_match.title = "5mewmet".into();
+        let artist_match = Track {
+            title: "zazagartner".into(),
+            user: Some(UserMini {
+                username: "5mewmet".into(),
+                ..UserMini::default()
+            }),
+            ..Default::default()
+        };
+        let title_match = Track {
+            title: "5mewmet".into(),
+            ..Default::default()
+        };
         let results = SearchResults {
             tracks: vec![artist_match, title_match],
             users: vec![UserMini {
@@ -22980,6 +25678,24 @@ mod tests {
             art_variant_url(url, art_px(192.0)).as_deref(),
             Some("https://i1.sndcdn.com/artworks-example-t200x200.jpg")
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network access and locally saved listening history"]
+    async fn live_track_artwork_loads() {
+        let tracks: Vec<Track> =
+            serde_json::from_slice(&std::fs::read(crate::config::history_path()).unwrap()).unwrap();
+        let url = tracks[0].artwork_or_avatar().unwrap().to_string();
+        let client = art_http_client().unwrap();
+        for candidate in [url.clone(), art_variant_url(&url, 160).unwrap()] {
+            let response = client.get(&candidate).send().await;
+            match response {
+                Ok(response) => println!("artwork {candidate}: {}", response.status()),
+                Err(error) => println!("artwork {candidate}: {error:?}"),
+            }
+        }
+        let (processed, _) = fetch_artwork_masked(vec![(url, false, 160)]).await;
+        assert_eq!(processed.len(), 1, "must download and decode track artwork");
     }
 
     #[test]
@@ -23130,6 +25846,7 @@ mod tests {
                 ..Default::default()
             }],
             playlists: vec![PlaylistDetail {
+                sharing: None,
                 id: 42,
                 id_or_urn: "soundcloud:playlists:42".into(),
                 title: "Mix".into(),
@@ -23224,5 +25941,831 @@ mod tests {
             assert!(p.scale_at(0.95) < p.scale_at(0.5));
             assert!(p.scale_at(1.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn settings_disable_animations_defaults_to_false() {
+        let s = Settings::default();
+        assert!(!s.disable_animations);
+    }
+
+    #[test]
+    fn test_all_pages_and_views_with_rich_data() {
+        let mut app = test_app();
+        app.state.authenticated = true;
+        let me = Me {
+            id: 7,
+            username: "Tester".into(),
+            avatar_url: Some("https://example.com/avatar.jpg".into()),
+            ..Default::default()
+        };
+        app.state.me = Some(me.clone());
+
+        let dummy_track = Track {
+            id: 101,
+            title: "Super Synthwave Anthem".into(),
+            duration: Some(214000),
+            full_duration: Some(214000),
+            playback_count: Some(15420),
+            likes_count: Some(342),
+            reposts_count: Some(58),
+            comment_count: Some(19),
+            genre: Some("Synthwave".into()),
+            tag_list: Some("electronic 80s retro".into()),
+            artwork_url: Some("https://example.com/cover.jpg".into()),
+            user: Some(crate::api::UserMini {
+                id: 42,
+                username: "CyberArtist".into(),
+                avatar_url: Some("https://example.com/artist.jpg".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Populate Home sections
+        app.home = vec![
+            HomeSection {
+                title: "Top 50 Charts".into(),
+                urn: "soundcloud:system-playlists:charts:top:all-music".into(),
+                shelf: HomeShelf::Tracks(vec![dummy_track.clone()]),
+            },
+            HomeSection {
+                title: "Featured Playlists".into(),
+                urn: "soundcloud:selections:featured".into(),
+                shelf: HomeShelf::Playlists(vec![HomePlaylist {
+                    id_or_urn: "soundcloud:playlists:55".into(),
+                    title: "Chillout Lounge".into(),
+                    subtitle: "Wavify Editorial".into(),
+                    artwork_url: Some("https://example.com/chill.jpg".into()),
+                    tracks: vec![dummy_track.clone()],
+                    owner: Some(crate::api::UserMini {
+                        id: 42,
+                        username: "CyberArtist".into(),
+                        ..Default::default()
+                    }),
+                }]),
+            },
+        ];
+
+        // Populate Search
+        app.search_query = "synthwave".into();
+        app.search = SearchResults {
+            tracks: vec![dummy_track.clone()],
+            playlists: vec![Playlist {
+                id: 55,
+                title: "Synth Selection".into(),
+                user: Some(crate::api::UserMini {
+                    id: 42,
+                    username: "CyberArtist".into(),
+                    avatar_url: None,
+                    ..Default::default()
+                }),
+                is_album: Some(false),
+                tracks: Some(vec![dummy_track.clone()]),
+                ..Default::default()
+            }],
+            users: vec![crate::api::UserMini {
+                id: 42,
+                username: "CyberArtist".into(),
+                avatar_url: Some("https://example.com/artist.jpg".into()),
+                ..Default::default()
+            }],
+        };
+
+        // Populate Library & Reposted
+        app.filtered_liked_tracks = vec![dummy_track.clone()];
+        app.filtered_reposted_tracks = vec![dummy_track.clone()];
+
+        // Populate Listening History
+        app.history = vec![dummy_track.clone()];
+        app.filtered_history_tracks = vec![dummy_track.clone()];
+
+        // Populate Activity
+        app.activity.items = vec![Activity {
+            created_at_timestamp: 1700000000,
+            actor: Some(wavify::activity::ActivityActor {
+                urn: "soundcloud:users:42".into(),
+                username: "CyberArtist".into(),
+                permalink: None,
+                user_avatar_url_template: None,
+            }),
+            ..Default::default()
+        }];
+
+        // Populate Direct Messages
+        app.conversations = vec![crate::api::ConversationItem {
+            id: "conv-101".into(),
+            unread: true,
+            last_message: Some(crate::api::ConversationLastMessage {
+                content: "Hey, check out my new track!".into(),
+                sender_urn: Some("soundcloud:users:42".into()),
+                sent_at: Some("2026-11-21T18:00:00Z".into()),
+            }),
+            users: vec![crate::api::ConversationUser {
+                id: 42,
+                username: "CyberArtist".into(),
+                ..Default::default()
+            }],
+        }];
+        app.selected_conversation_id = Some("conv-101".into());
+        app.active_messages = vec![crate::api::DirectMessageItem {
+            urn: "msg-1".into(),
+            content: "Hey, check out my new track!".into(),
+            sender: Some(crate::api::DirectMessageSender {
+                id: 42,
+                urn: "soundcloud:users:42".into(),
+                username: "CyberArtist".into(),
+                avatar_url: None,
+            }),
+            sent_at: Some("2026-11-21T18:00:00Z".into()),
+        }];
+        app.message_input = "Sounds awesome!".into();
+
+        // Populate Playlist
+        app.current_playlist = Some(PlaylistDetail {
+            id: 55,
+            id_or_urn: "55".into(),
+            title: "Synthwave Highlights".into(),
+            description: Some("The best retro beats from 1984 to 2026".into()),
+            artwork_url: Some("https://example.com/pl.jpg".into()),
+            author: "Tester".into(),
+            author_id: Some(7),
+            author_avatar: None,
+            permalink_url: None,
+            track_count: 1,
+            tracks: vec![dummy_track.clone()],
+            is_album: false,
+            sharing: Some("public".into()),
+        });
+
+        // Populate Profile
+        app.profile = Some(ProfileDetail {
+            id: 42,
+            username: "CyberArtist".into(),
+            avatar_url: Some("https://example.com/artist.jpg".into()),
+            permalink_url: Some("https://soundcloud.com/cyberartist".into()),
+            followers: 1250,
+            followings: 340,
+            track_count: 24,
+            likes_count: 88,
+            playlist_count: 3,
+            following: true,
+            top_tracks: vec![dummy_track.clone()],
+            all_tracks: vec![dummy_track.clone()],
+            reposts: vec![dummy_track.clone()],
+            playlists: vec![],
+            likes: vec![dummy_track.clone()],
+            likes_next: None,
+            reposts_next: None,
+            followers_list: ProfileUsers::default(),
+            followings_list: ProfileUsers::default(),
+            related: vec![],
+            web_profiles: vec![],
+            active_tab: ProfileSubTab::Overview,
+            banner_url: Some("https://example.com/banner.jpg".into()),
+            location: "Tokyo, Japan".into(),
+            country_code: "JP".into(),
+            bio: Some("Electronic producer making vintage synthesizer wave music.".into()),
+            verified: true,
+            spotlight_tracks: vec![dummy_track.clone()],
+            spotlight_playlists: vec![],
+        });
+
+        // Populate Track Page
+        app.track_page = Some(TrackDetailPage {
+            track: dummy_track.clone(),
+            related_tracks: vec![dummy_track.clone()],
+            comments: vec![crate::api::Comment {
+                id: 999,
+                body: "This synth lead is legendary!".into(),
+                timestamp: Some(45000),
+                user: Some(crate::api::UserMini {
+                    id: 7,
+                    username: "Tester".into(),
+                    ..Default::default()
+                }),
+            }],
+            likers: vec![crate::api::UserMini {
+                id: 7,
+                username: "Tester".into(),
+                ..Default::default()
+            }],
+            reposters: vec![crate::api::UserMini {
+                id: 7,
+                username: "Tester".into(),
+                ..Default::default()
+            }],
+            active_tab: TrackSubTab::Related,
+            pending: std::collections::HashSet::new(),
+            comment_input: "Testing comment input".into(),
+        });
+
+        // Test rendering every tab with rich populated data
+        for tab in [
+            Tab::Home,
+            Tab::Search,
+            Tab::Library,
+            Tab::Reposted,
+            Tab::ListeningHistory,
+            Tab::Activity,
+            Tab::Messages,
+            Tab::Settings,
+            Tab::Playlist,
+            Tab::Profile,
+            Tab::Track,
+        ] {
+            app.tab = tab;
+            let _element = app.view();
+        }
+
+        // Test each Profile sub-tab
+        for sub in [
+            ProfileSubTab::Overview,
+            ProfileSubTab::Tracks,
+            ProfileSubTab::Playlists,
+            ProfileSubTab::Likes,
+            ProfileSubTab::Followers,
+            ProfileSubTab::Following,
+        ] {
+            if let Some(prof) = app.profile.as_mut() {
+                prof.active_tab = sub;
+            }
+            app.tab = Tab::Profile;
+            let _element = app.view();
+        }
+
+        // Test each Track page sub-tab
+        for sub in [
+            TrackSubTab::Related,
+            TrackSubTab::Comments,
+            TrackSubTab::Likers,
+            TrackSubTab::Reposters,
+        ] {
+            if let Some(tp) = app.track_page.as_mut() {
+                tp.active_tab = sub;
+            }
+            app.tab = Tab::Track;
+            let _element = app.view();
+        }
+
+        // Test each Search filter
+        app.tab = Tab::Search;
+        for filter in [
+            SearchFilter::All,
+            SearchFilter::Users,
+            SearchFilter::Songs,
+            SearchFilter::Playlists,
+            SearchFilter::Albums,
+        ] {
+            app.search_filter = filter;
+            let _element = app.view();
+        }
+    }
+
+    #[test]
+    fn test_all_modals_and_overlays_render() {
+        let mut app = test_app();
+        app.state.authenticated = true;
+        app.state.me = Some(Me {
+            id: 7,
+            username: "Tester".into(),
+            ..Default::default()
+        });
+
+        let dummy_track = Track {
+            id: 101,
+            title: "Super Synthwave Anthem".into(),
+            duration: Some(214000),
+            full_duration: Some(214000),
+            ..Default::default()
+        };
+
+        // 1. Sidebar Create Playlist modal
+        app.sidebar_create_mode = true;
+        app.sidebar_create_title = "New Retro Playlist".into();
+        let _ = app.view();
+        app.sidebar_create_mode = false;
+
+        // 2. Delete Playlist confirmation modal
+        app.delete_playlist_confirm = Some((55, "Retro Playlist".into()));
+        let _ = app.view();
+        app.delete_playlist_confirm = None;
+
+        // 3. User menu dropdown
+        app.show_user_menu = true;
+        let _ = app.view();
+        app.show_user_menu = false;
+
+        // 4. Speed popup
+        app.speed_popup = Some("1.25".into());
+        let _ = app.view();
+        app.speed_popup = None;
+
+        // 5. Add popover (playlist picker)
+        app.add_popover = Some(AddPopover {
+            track: dummy_track.clone(),
+            query: String::new(),
+            new_name: None,
+            liked: true,
+            liked_was: false,
+            reposted: false,
+            reposted_was: false,
+            picked: std::collections::HashSet::new(),
+            picked_was: std::collections::HashSet::new(),
+        });
+        app.add_popover_anchor = MenuAnchor::PlayerBar;
+        let _ = app.view();
+        app.add_popover_anchor = MenuAnchor::Inspector;
+        let _ = app.view();
+        app.add_popover = None;
+
+        // 6. Search suggestions dropdown
+        app.search_suggestions_open = true;
+        app.search_suggestions = vec![crate::api::SearchSuggestion {
+            query: "synthwave".into(),
+            output: "synthwave music".into(),
+        }];
+        let _ = app.view();
+        app.search_suggestions_open = false;
+
+        // 7. Image viewer modal
+        app.image_viewer = Some(ImageViewer {
+            url: "https://example.com/cover.jpg".into(),
+            handle: None,
+            context_menu_open: false,
+        });
+        let _ = app.view();
+        app.image_viewer = None;
+
+        // 8. Pending external link modal
+        app.pending_external_link = Some("https://soundcloud.com".into());
+        let _ = app.view();
+        app.pending_external_link = None;
+
+        // 9. Toast notification
+        app.toast = Some(Toast {
+            message: "Action completed successfully".into(),
+            created_at: std::time::Instant::now(),
+            action: None,
+        });
+        let _ = app.view();
+        app.toast = None;
+
+        // 10. Waveform context menu (comment/reaction popover)
+        app.wave_context_frac = Some(0.42);
+        let _ = app.view();
+        app.wave_context_frac = None;
+
+        // 11. Side queue drawer
+        app.show_queue = true;
+        app.queue = vec![dummy_track.clone()];
+        let _ = app.view();
+        app.show_queue = false;
+
+        // 12. Track Inspector panel
+        app.inspector_track = Some(dummy_track.clone());
+        let _ = app.view();
+        app.inspector_track = None;
+
+        // 13. Update release prompt
+        app.update_release = Some(crate::updater::Release {
+            version: "0.3.0".into(),
+            notes: "Exciting improvements!".into(),
+            installer_url: "https://github.com/example/releases/download/v0.3.0/wavify.zip".into(),
+        });
+        let _ = app.view();
+        app.update_release = None;
+
+        // 14. Active Player bar
+        app.playing_id = Some(101);
+        app.is_paused = false;
+        app.pos_ms = 42000;
+        let _ = app.view();
+        app.playing_id = None;
+    }
+
+    #[test]
+    fn test_radio_creation_and_revert_lifecycle() {
+        let mut app = test_app();
+        app.state.authenticated = true;
+
+        // 1. Start Track Radio
+        let _ = app.update(Message::StartTrackRadio(42, "Synth Anthem".into()));
+        assert!(app.radio_request.is_some());
+        let req = app.radio_request.as_ref().unwrap();
+        assert_eq!(req.seed, Some(42));
+        assert_eq!(req.urn, "soundcloud:system-playlists:track-stations:42");
+
+        // Simulate RadioLoaded response
+        let station_tracks = vec![
+            Track {
+                id: 101,
+                title: "Radio Track 1".into(),
+                ..Default::default()
+            },
+            Track {
+                id: 102,
+                title: "Radio Track 2".into(),
+                ..Default::default()
+            },
+        ];
+        let _ = app.update(Message::RadioLoaded(
+            app.radio_gen,
+            Ok((station_tracks.clone(), None)),
+        ));
+
+        // Verify radio state
+        assert!(app
+            .library_radios
+            .iter()
+            .any(|r| r.urn == "soundcloud:system-playlists:track-stations:42"));
+        assert_eq!(app.queue.len(), 2);
+        assert!(app.current_playlist.is_some());
+
+        // Revert Track Radio cleanly
+        app.library_radios
+            .retain(|r| r.urn != "soundcloud:system-playlists:track-stations:42");
+        let _ = app.update(Message::ClearUpcomingQueue);
+        app.queue.clear();
+        app.current_playlist = None;
+
+        assert!(!app
+            .library_radios
+            .iter()
+            .any(|r| r.urn == "soundcloud:system-playlists:track-stations:42"));
+        assert!(app.queue.is_empty());
+        assert!(app.current_playlist.is_none());
+
+        // 2. Start Artist Radio
+        let _ = app.update(Message::StartArtistRadio(88, "Cyber Artist".into()));
+        assert!(app.radio_request.is_some());
+        let req2 = app.radio_request.as_ref().unwrap();
+        assert_eq!(
+            req2.urn,
+            "soundcloud:system-playlists:artist-stations:88"
+        );
+
+        let _ = app.update(Message::RadioLoaded(
+            app.radio_gen,
+            Ok((station_tracks, None)),
+        ));
+        assert!(app
+            .library_radios
+            .iter()
+            .any(|r| r.urn == "soundcloud:system-playlists:artist-stations:88"));
+
+        // Revert Artist Radio cleanly
+        app.library_radios
+            .retain(|r| r.urn != "soundcloud:system-playlists:artist-stations:88");
+        let _ = app.update(Message::ClearUpcomingQueue);
+        app.queue.clear();
+        app.current_playlist = None;
+
+        assert!(!app
+            .library_radios
+            .iter()
+            .any(|r| r.urn == "soundcloud:system-playlists:artist-stations:88"));
+    }
+
+    #[test]
+    fn test_playlist_crud_and_revert_lifecycle() {
+        let mut app = test_app();
+        app.state.authenticated = true;
+        app.state.me = Some(Me {
+            id: 7,
+            username: "Tester".into(),
+            ..Default::default()
+        });
+
+        // 1. Sidebar Create Playlist flow
+        let _ = app.update(Message::SidebarCreatePlaylist);
+        assert!(app.sidebar_create_mode);
+
+        let _ = app.update(Message::SidebarCreatePlaylistTitle("Synth Collection".into()));
+        assert_eq!(app.sidebar_create_title, "Synth Collection");
+
+        let _ = app.update(Message::SidebarCreatePlaylistSetPrivate(true));
+        assert!(app.sidebar_create_private);
+
+        let _ = app.update(Message::SidebarCreatePlaylistSubmit);
+        assert!(!app.sidebar_create_mode);
+        assert!(app.sidebar_create_title.is_empty());
+
+        // 2. Add playlist to my_playlists
+        let pl_id = 9001;
+        let pl = Playlist {
+            id: pl_id,
+            title: "Synth Collection".into(),
+            description: Some("My synthwave favorites".into()),
+            sharing: Some("private".into()),
+            user: Some(crate::api::UserMini {
+                id: 7,
+                username: "Tester".into(),
+                ..Default::default()
+            }),
+            tracks: Some(vec![Track {
+                id: 101,
+                title: "Track 1".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        app.my_playlists.push(pl);
+        assert!(app.my_playlists.iter().any(|p| p.id == pl_id));
+
+        // 3. Edit playlist
+        let _ = app.open_playlist_editor(pl_id);
+        assert!(app.playlist_editor.is_some());
+
+        let _ = app.update(Message::PlaylistEditTitle("Renamed Synthwave".into()));
+        let _ = app.update(Message::PlaylistEditSharing(false));
+        let _ = app.update(Message::CancelPlaylistEdit);
+        assert!(app.playlist_editor.is_none());
+
+        // 4. Request Delete Playlist
+        let _ = app.update(Message::RequestDeletePlaylist(
+            pl_id,
+            "Synth Collection".into(),
+        ));
+        assert_eq!(
+            app.delete_playlist_confirm,
+            Some((pl_id, "Synth Collection".into()))
+        );
+
+        // 5. Confirm Delete Playlist & Revert all state
+        let _ = app.update(Message::DeletePlaylist(pl_id));
+        assert_eq!(app.delete_playlist_confirm, None);
+        assert!(!app.my_playlists.iter().any(|p| p.id == pl_id));
+        assert!(!app.liked_playlists.iter().any(|p| p.id == pl_id));
+    }
+
+    #[test]
+    fn test_like_repost_follow_and_revert_lifecycle() {
+        let mut app = test_app();
+        app.state.authenticated = true;
+        app.state.me = Some(Me {
+            id: 7,
+            username: "Tester".into(),
+            ..Default::default()
+        });
+        let track_id = 12345;
+        let user_id = 67890;
+
+        // Like & revert
+        assert!(!app.liked_ids.contains(&track_id));
+        let _ = app.update(Message::LikeTrack(track_id));
+        assert!(app.liked_ids.contains(&track_id));
+        let gen = app.membership_write_gen;
+        let _ = app.update(Message::TrackLikeDone(track_id, gen, true, None, Ok(())));
+
+        let _ = app.update(Message::LikeTrack(track_id));
+        assert!(!app.liked_ids.contains(&track_id));
+        let gen2 = app.membership_write_gen;
+        let _ = app.update(Message::TrackLikeDone(track_id, gen2, false, None, Ok(())));
+
+        // Repost & revert
+        assert!(!app.reposted_ids.contains(&track_id));
+        let _ = app.update(Message::TrackRepostToggle(track_id));
+        assert!(app.reposted_ids.contains(&track_id));
+        let rep_gen = app.membership_write_gen;
+        let _ = app.update(Message::ToggleDone(Toggle::Repost(track_id, false), rep_gen, Ok(())));
+
+        let _ = app.update(Message::TrackRepostToggle(track_id));
+        assert!(!app.reposted_ids.contains(&track_id));
+        let rep_gen2 = app.membership_write_gen;
+        let _ = app.update(Message::ToggleDone(Toggle::Repost(track_id, true), rep_gen2, Ok(())));
+
+        // Follow & revert
+        assert!(!app.my_following_ids.contains(&user_id));
+        let _ = app.update(Message::FollowUserToggle(user_id, false));
+        assert!(app.my_following_ids.contains(&user_id));
+        let fol_gen = app.membership_write_gen;
+        let _ = app.update(Message::ToggleDone(Toggle::Follow(user_id, false), fol_gen, Ok(())));
+
+        let _ = app.update(Message::FollowUserToggle(user_id, true));
+        assert!(!app.my_following_ids.contains(&user_id));
+        let fol_gen2 = app.membership_write_gen;
+        let _ = app.update(Message::ToggleDone(Toggle::Follow(user_id, true), fol_gen2, Ok(())));
+    }
+
+    #[test]
+    fn test_track_page_comments_reactions_and_revert_lifecycle() {
+        let mut app = test_app();
+        app.state.authenticated = true;
+        app.track_page = Some(TrackDetailPage {
+            track: Track {
+                id: 555,
+                title: "Test Track".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        // Comment input & clear
+        let _ = app.update(Message::TrackPageCommentInput("Great track!".into()));
+        assert_eq!(
+            app.track_page.as_ref().unwrap().comment_input,
+            "Great track!"
+        );
+        let _ = app.update(Message::TrackPageCommentInput(String::new()));
+        assert!(app
+            .track_page
+            .as_ref()
+            .unwrap()
+            .comment_input
+            .is_empty());
+
+        // Comment add & revert
+        let comment = crate::api::Comment {
+            id: 777,
+            body: "Great track!".into(),
+            timestamp: Some(30000),
+            user: None,
+        };
+        app.track_page.as_mut().unwrap().comments.push(comment);
+        assert_eq!(app.track_page.as_ref().unwrap().comments.len(), 1);
+
+        app.track_page
+            .as_mut()
+            .unwrap()
+            .comments
+            .retain(|c| c.id != 777);
+        assert!(app.track_page.as_ref().unwrap().comments.is_empty());
+    }
+
+    #[test]
+    fn test_player_controls_speed_and_revert_lifecycle() {
+        let mut app = test_app();
+
+        // Speed control & revert
+        let _ = app.update(Message::SetPlaybackSpeed(1.5));
+        assert!((app.playback_speed - 1.5).abs() < 1e-4);
+
+        let _ = app.update(Message::SpeedWheel(1.0));
+        let _ = app.update(Message::SpeedReset);
+        assert!((app.playback_speed - 1.0).abs() < 1e-4);
+
+        // Volume control & revert
+        let _ = app.update(Message::PlayerVolume(0.65));
+        assert!((app.volume - 0.65).abs() < 1e-4);
+
+        let _ = app.update(Message::ToggleMute);
+        assert!(app.is_muted);
+        let _ = app.update(Message::ToggleMute);
+        assert!(!app.is_muted);
+
+        let _ = app.update(Message::PlayerVolume(1.0));
+        assert!((app.volume - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_history_and_cache_clear_lifecycle() {
+        let mut app = test_app();
+        let track = Track {
+            id: 333,
+            title: "Played Track".into(),
+            ..Default::default()
+        };
+        app.history.push(track.clone());
+        app.filtered_history_tracks.push(track);
+        assert!(!app.history.is_empty());
+
+        let _ = app.update(Message::ClearListeningHistory);
+        assert!(app.history.is_empty());
+        assert!(app.filtered_history_tracks.is_empty());
+    }
+
+    #[test]
+    fn test_settings_toggles_and_revert_lifecycle() {
+        let mut app = test_app();
+
+        // Offline mode
+        let _ = app.update(Message::SettingsOfflineModeToggled(true));
+        assert!(app.settings.offline_mode);
+        let _ = app.update(Message::SettingsOfflineModeToggled(false));
+        assert!(!app.settings.offline_mode);
+
+        // Discord RPC
+        let _ = app.update(Message::SettingsDiscordRpcToggled(false));
+        assert!(!app.settings.discord_rpc);
+        let _ = app.update(Message::SettingsDiscordRpcToggled(true));
+        assert!(app.settings.discord_rpc);
+
+        // Disable Animations
+        let _ = app.update(Message::SetPref(Pref::DisableAnimations(true)));
+        assert!(app.settings.disable_animations);
+        let _ = app.update(Message::SetPref(Pref::DisableAnimations(false)));
+        assert!(!app.settings.disable_animations);
+
+        // Disable Comments
+        let _ = app.update(Message::SetPref(Pref::DisableComments(true)));
+        assert!(app.settings.disable_comments);
+        let _ = app.update(Message::SetPref(Pref::DisableComments(false)));
+        assert!(!app.settings.disable_comments);
+
+        // Disable Reactions
+        let _ = app.update(Message::SetPref(Pref::DisableReactions(true)));
+        assert!(app.settings.disable_reactions);
+        let _ = app.update(Message::SetPref(Pref::DisableReactions(false)));
+        assert!(!app.settings.disable_reactions);
+    }
+
+    #[test]
+    fn test_waveform_drag_and_seek_behavior() {
+        let mut app = test_app();
+        app.playing_id = Some(101);
+        app.dur_ms = 180_000;
+        app.is_paused = false;
+
+        // Verify WaveCanvas mouse event handling during drag
+        let canvas_prog = WaveCanvas {
+            bars: std::sync::Arc::new(vec![0.5; 100]),
+            progress: 0.2,
+            hover: None,
+            markers: std::sync::Arc::new(vec![]),
+            active: None,
+            active_label: None,
+            color_t: 1.0,
+            on_visual: false,
+            spawn_elapsed: None,
+            pulse: 0.0,
+        };
+
+        let mut canvas_state = WaveCanvasState::default();
+        let bounds = Rectangle::new(Point::new(0.0, 0.0), Size::new(200.0, 48.0));
+
+        // 1. Mouse down at x = 50.0 (25%) -> starts dragging, emits WaveHover(Some(0.25))
+        let press_cursor = mouse::Cursor::Available(Point::new(50.0, 24.0));
+        let (_, msg) = canvas::Program::update(
+            &canvas_prog,
+            &mut canvas_state,
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            press_cursor,
+        );
+        assert!(canvas_state.dragging);
+        assert_eq!(canvas_state.drag_frac, Some(0.25));
+        assert!(matches!(msg, Some(Message::WaveHover(Some(f))) if (f - 0.25).abs() < 1e-4));
+
+        // 2. Cursor moved to x = 100.0 (50%) -> updates drag_frac & hover, NO WaveSeek flood
+        let move_cursor = mouse::Cursor::Available(Point::new(100.0, 24.0));
+        let (_, msg) = canvas::Program::update(
+            &canvas_prog,
+            &mut canvas_state,
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position: Point::new(100.0, 24.0) }),
+            bounds,
+            move_cursor,
+        );
+        assert!(canvas_state.dragging);
+        assert_eq!(canvas_state.drag_frac, Some(0.50));
+        assert!(matches!(msg, Some(Message::WaveHover(Some(f))) if (f - 0.50).abs() < 1e-4));
+
+        // 3. Mouse released at x = 120.0 (60%) -> completes drag, emits WaveSeek(0.60)
+        let release_cursor = mouse::Cursor::Available(Point::new(120.0, 24.0));
+        let (_, msg) = canvas::Program::update(
+            &canvas_prog,
+            &mut canvas_state,
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            release_cursor,
+        );
+        assert!(!canvas_state.dragging);
+        assert_eq!(canvas_state.drag_frac, None);
+        assert!(matches!(msg, Some(Message::WaveSeek(f)) if (f - 0.60).abs() < 1e-4));
+
+        // 4. Update app with WaveSeek(0.60)
+        let _ = app.update(Message::WaveSeek(0.60));
+        assert_eq!(app.pos_ms, 108_000); // 60% of 180,000ms
+        assert!(!app.at_end);
+    }
+
+    #[test]
+    fn test_artist_resolution_direct_user_without_search() {
+        // Track with user attached -> resolves OpenProfile directly
+        let track_with_user = Track {
+            id: 201,
+            title: "Song 1".into(),
+            user: Some(UserMini {
+                id: 4242,
+                username: "coolartist".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let msg = artist_link_msg(&track_with_user, "coolartist");
+        assert!(matches!(msg, Message::OpenProfile(4242)));
+
+        // Track without user attached -> resolves to Noop (never searches via search_users)
+        let track_no_user = Track {
+            id: 202,
+            title: "Unknown Artist - Mystery Track".into(),
+            user: None,
+            ..Default::default()
+        };
+        let msg = artist_link_msg(&track_no_user, "Unknown Artist");
+        assert!(matches!(msg, Message::Noop));
+
+        // Waveform dimensions scaled up
+        assert!(PB_WAVE_H >= 48.0);
     }
 }

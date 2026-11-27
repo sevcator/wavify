@@ -20,11 +20,48 @@ pub fn normalize_cookie_header(raw: &str) -> String {
     } else if let Some(rest) = s.strip_prefix("cookie") {
         s = rest.trim();
     }
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_matches(|c| c == '"' || c == '\'')
-        .to_string()
+    let cleaned: Vec<&str> = s
+        .split(';')
+        .map(str::trim)
+        .filter(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            if let Some((name, val)) = part.split_once('=') {
+                let name = name.trim();
+                // Exclude known bloated OneTrust / tracking consent payloads that exceed mobile API header buffer limits
+                if name.eq_ignore_ascii_case("OTAdditionalConsentString")
+                    || name.eq_ignore_ascii_case("eupubconsent-v2")
+                    || val.len() > 1024
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    cleaned.join("; ")
+}
+
+/// Keep the request cookie consistent with its current OAuth header, including
+/// after a token refresh. Match cookie names rather than substring matches.
+pub fn cookies_with_access(raw: &str, access: Option<&str>) -> String {
+    let Some(access) = access.filter(|access| !access.is_empty()) else {
+        return raw.to_string();
+    };
+    let mut cookies = vec![format!("oauth_token={access}")];
+    cookies.extend(
+        raw.split(';')
+            .map(str::trim)
+            .filter(|cookie| !cookie.is_empty())
+            .filter(|cookie| {
+                cookie
+                    .split_once('=')
+                    .is_none_or(|(name, _)| name.trim() != "oauth_token")
+            })
+            .map(str::to_string),
+    );
+    cookies.join("; ")
 }
 
 /// Cookie-jar writes one at a time: two responses updating datadome at once
@@ -170,9 +207,15 @@ pub fn save_access_token(
         access_token: access.to_string(),
         refresh_token: refresh.unwrap_or_default(),
         scope: "non-expiring".into(),
-        expires_at_ms: now_ms() + expires_in.unwrap_or(365 * 24 * 3600) as u64 * 1000,
+        expires_at_ms: now_ms() + expires_in.unwrap_or(365 * 24 * 3600) * 1000,
     };
-    std::fs::write(token_path(), serde_json::to_string(&token)?)?;
+    let path = token_path();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(&token)?)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -190,7 +233,7 @@ fn verify_token(access: &str) -> Result<String> {
             .header("Authorization", format!("OAuth {access}"))
             .header("Accept", "application/json")
             .header("User-Agent", USER_AGENT)
-            .header("App-Version", APP_VERSION)
+            .header("App-Version", MOBILE_APP_VERSION)
             .send();
         match resp {
             Ok(r) if r.status().is_success() => {

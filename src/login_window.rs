@@ -7,7 +7,7 @@
 //! `sc://auth?code=...` redirect of SoundCloud's app sign-in page is still
 //! caught, should it come up.
 
-use crate::auth::{b64_sha256, gen_pkce, save_pending};
+use crate::auth::{gen_pkce, save_pending, Auth};
 use crate::config::*;
 use anyhow::{bail, Result};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -27,30 +27,19 @@ pub fn login_window() -> Result<Token> {
 }
 
 fn extract_code(url: &str) -> Option<String> {
-    if url.contains("sc://auth") {
-        let pos = url.find("code=")?;
-        let rest = &url[pos + 5..];
-        let code = rest.split('&').next()?;
-        if code.is_empty() {
-            None
-        } else {
-            Some(code.to_string())
-        }
-    } else {
-        None
-    }
+    crate::auth::parse_code_from_arg(url)
 }
 
 fn exchange_headless(code: &str, verifier: &str) -> Result<Token> {
     let http = reqwest::blocking::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
         .build()?;
-    let auth_header = b64_sha256(format!("{CLIENT_ID}:{CLIENT_SECRET}").as_bytes());
+    let auth_header = Auth::basic_header();
     let params = [
         ("grant_type", "authorization_code"),
         ("client_id", CLIENT_ID),
         ("code", code),
-        ("redirect_uri", "sc://auth"),
+        ("redirect_uri", APP_REDIRECT_URI),
         ("code_verifier", verifier),
     ];
     let resp: OAuthTokenResponse = http
@@ -63,7 +52,13 @@ fn exchange_headless(code: &str, verifier: &str) -> Result<Token> {
         .json()?;
     let token = Token::from_oauth(&resp);
     if let Ok(j) = serde_json::to_string(&token) {
-        let _ = std::fs::write(token_path(), j);
+        let path = token_path();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &j).is_ok()
+            && std::fs::rename(&tmp, &path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
     Ok(token)
 }
@@ -173,9 +168,15 @@ const SITE_SCRIPT: &str = r#"
       if (got.code) break;
     }
     busy = false;
-    if (got.code) { done = true; window.ipc.postMessage('code=' + got.code); return; }
+    if (got.code) {
+      done = true;
+      try { window.ipc.postMessage('cookies=' + document.cookie); } catch (_) {}
+      window.ipc.postMessage('code=' + got.code);
+      return;
+    }
     if (signedIn()) {
       done = true;
+      try { window.ipc.postMessage('cookies=' + document.cookie); } catch (_) {}
       const t = cookie('oauth_token');
       window.ipc.postMessage(t ? 'webtoken=' + t : 'refused=' + got.status);
     }
@@ -244,6 +245,13 @@ fn run_login_window() -> Result<Token> {
                 return;
             }
             crate::dlog!("[login] page says {}", msg.split('=').next().unwrap_or(""));
+            if let Some(cookies) = msg.strip_prefix("cookies=") {
+                if !cookies.trim().is_empty() {
+                    let _ = wavify::cookie_auth::save_cookies(cookies);
+                    crate::log!("login: captured and saved session cookies from webview");
+                }
+                return;
+            }
             let token_like = |v: &str| {
                 !v.is_empty()
                     && v.len() < 512

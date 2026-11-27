@@ -66,7 +66,7 @@ impl Auth {
         })
     }
 
-    fn basic_header() -> String {
+    pub fn basic_header() -> String {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD
             .encode(format!("{CLIENT_ID}:{CLIENT_SECRET}").as_bytes())
@@ -77,7 +77,7 @@ impl Auth {
             ("grant_type", "authorization_code"),
             ("client_id", CLIENT_ID),
             ("code", code),
-            ("redirect_uri", REDIRECT_URI),
+            ("redirect_uri", APP_REDIRECT_URI),
             ("code_verifier", verifier),
         ];
         let resp: OAuthTokenResponse = self
@@ -196,29 +196,32 @@ impl Auth {
 
 /// Extract `code` from a browser-invoked URL argument: sc://auth?code=...
 pub fn parse_code_from_arg(arg: &str) -> Option<String> {
-    let pos = arg.find("code=")?;
-    let rest = &arg[pos + 5..];
-    let code = rest.split('&').next()?.trim_matches('"').trim_matches('\'');
-    if code.is_empty() {
-        None
-    } else {
-        Some(code.to_string())
+    let url = reqwest::Url::parse(arg.trim().trim_matches(['"', '\''])).ok()?;
+    if url.scheme() != "sc"
+        || url.host_str() != Some("auth")
+        || !matches!(url.path(), "" | "/")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
     }
+    let mut codes = url.query_pairs().filter(|(key, _)| key == "code");
+    let code = codes.next()?.1.into_owned();
+    (!code.trim().is_empty() && codes.next().is_none()).then_some(code)
 }
 
 /// Headless exchange using pending verifier saved at login start.
 pub async fn complete_login(code: String) -> Result<()> {
     let pending: PendingAuth =
         serde_json::from_str(&std::fs::read_to_string(auth_pending_path())?)?;
-    let _ = std::fs::remove_file(auth_pending_path());
     let settings = Settings::load();
     if let Some(proxy) = settings.proxy.as_deref().filter(|proxy| !proxy.is_empty()) {
         crate::proxy_pool::verify_configured_proxy(proxy).await?;
-    } else if !crate::proxy_pool::soundcloud_reachable_directly().await {
-        bail!("SoundCloud is not reachable directly; configure a working proxy in Wavify before completing sign-in");
     }
     let auth = Auth::new(&settings)?;
     auth.exchange_code(&code, &pending.verifier).await?;
+    let _ = std::fs::remove_file(auth_pending_path());
     Ok(())
 }
 
@@ -228,4 +231,52 @@ pub fn save_pending(verifier: &str) -> std::io::Result<()> {
         started_ms: now_ms(),
     };
     std::fs::write(auth_pending_path(), serde_json::to_string(&p)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_codes_are_decoded_without_fragments() {
+        assert_eq!(
+            parse_code_from_arg("sc://auth?code=a%2Bb%2Fc%3D&state=123#fragment"),
+            Some("a+b/c=".into())
+        );
+        assert_eq!(
+            parse_code_from_arg(" \"sc://auth?code=hello\" "),
+            Some("hello".into())
+        );
+        assert_eq!(
+            parse_code_from_arg("sc://auth/?code=hello"),
+            Some("hello".into())
+        );
+    }
+
+    #[test]
+    fn callbacks_require_the_registered_origin_and_one_nonempty_code() {
+        for arg in [
+            "sc://auth?not_code=hello",
+            "https://example.com?code=hello",
+            "sc://other?code=hello",
+            "sc://auth/other?code=hello",
+            "sc://auth?code=",
+            "sc://auth?code=one&code=two",
+            "sc://user@auth?code=hello",
+            "file-code=hello.exe",
+        ] {
+            assert!(
+                parse_code_from_arg(arg).is_none(),
+                "accepted invalid callback {arg}"
+            );
+        }
+    }
+
+    #[test]
+    fn basic_auth_encodes_credentials_instead_of_hashing_them() {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(Auth::basic_header())
+            .unwrap();
+        assert_eq!(decoded, format!("{CLIENT_ID}:{CLIENT_SECRET}").into_bytes());
+    }
 }

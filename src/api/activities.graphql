@@ -1,0 +1,108 @@
+fragment Actor on User {
+  urn
+  username
+  permalink
+  userAvatarUrlTemplate
+  verified
+  followed
+}
+
+## Track Related
+fragment TrackTarget on Track {
+  urn
+  title
+  artworkUrlTemplate
+}
+
+## Playlist related
+fragment PlaylistTarget on Playlist {
+  urn
+  playlistTitle:title
+  artworkUrlTemplate
+}
+
+fragment TrackActivity on Activity {
+  __typename
+  createdAtTimestamp
+  target {
+    ...TrackTarget
+  }
+  actor {
+    ...Actor
+  }
+}
+
+fragment PlRepostActivity on PlaylistRepostActivity {
+  __typename
+  createdAtTimestamp
+  target {
+    ...PlaylistTarget
+  }
+  actor {
+    ...Actor
+  }
+}
+
+fragment PlLikeActivity on PlaylistLikeActivity {
+   __typename
+  createdAtTimestamp
+  target {
+    ...PlaylistTarget
+  }
+  actor {
+    ...Actor
+  }
+}
+
+fragment CommentActivity on TrackCommentActivity {
+  __typename
+  createdAtTimestamp
+  target {
+    urn
+    body
+    trackTime
+    track {
+      ...TrackTarget
+    }
+    reactions {
+      userReaction
+    }
+  }
+  actor {
+    ...Actor
+  }
+  commentType
+}
+
+fragment FollowActivity on UserFollowActivity {
+  __typename
+  createdAtTimestamp
+  actor {
+  ...Actor
+  }
+}
+
+fragment ReactionActivity on TrackReactionActivity {
+  __typename
+  ...TrackActivity
+  reaction
+  totalDistinctUserReactions
+}
+
+query myActivities($input: MyActivitiesInput) {
+    myActivities(input: $input) {
+        activities {
+            ...TrackActivity
+            ...PlRepostActivity
+            ...PlLikeActivity
+            ...FollowActivity
+            ...CommentActivity
+            ...ReactionActivity
+        }
+        pageInfo {
+            startCursor
+            endCursor
+            hasNextPage
+        }
+    }
+}

@@ -2,6 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const CLIENT_ID: &str = "hqiIMkQLy7B8EFrfa2k0zxNdZKDnBe2s";
+pub const CLIENT_ID_SPARE: &str = "SSdQ80vM8nLPhbDBylHl2JFK6ElhBr9B";
+pub const CLIENT_ID_EXPIRING: &str = "IYLnKLLeT8InlOERwZ2GZMxocpW4gusY";
+pub const CLIENT_ID_EXPIRING_SPARE: &str = "QOFuKCOeAXIph267vzqj3B1wb65cZVAQ";
+pub const CLIENT_ID_POOL: &[&str] = &[
+    CLIENT_ID,
+    CLIENT_ID_SPARE,
+    CLIENT_ID_EXPIRING,
+    CLIENT_ID_EXPIRING_SPARE,
+];
 pub const CLIENT_SECRET: &str = "VJJYdzxTpcMx3FM81yA5BgGnzBXX7Yk3";
 
 pub const AUTH_API: &str = "https://api-auth.soundcloud.com";
@@ -9,8 +18,19 @@ pub const V2_API: &str = "https://api-v2.soundcloud.com";
 pub const MOBILE_API: &str = "https://api-mobile.soundcloud.com";
 /// GraphQL endpoint of the mobile app (quick reactions and more).
 pub const GRAPH_API: &str = "https://graph.soundcloud.com/graphql";
-pub const USER_AGENT: &str = "SoundCloud-Android/2026.06.03 (Android 16; VK 358040)";
-pub const APP_VERSION: &str = "2026.06.03";
+pub const USER_AGENT: &str = "SoundCloud/2026.06.03-release (Android 16; VK 358040)";
+pub const APP_VERSION: &str = "2026.06.03-release";
+/// Android's HttpHeaderInterceptor sends the numeric version code.
+pub const MOBILE_APP_VERSION: &str = "358040";
+
+/// Cycle to the next client ID in the pool if the current one is rate-limited or challenged.
+pub fn rotate_client_id(current: &str) -> &'static str {
+    let pos = CLIENT_ID_POOL
+        .iter()
+        .position(|&id| id == current)
+        .unwrap_or(0);
+    CLIENT_ID_POOL[(pos + 1) % CLIENT_ID_POOL.len()]
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
@@ -78,6 +98,9 @@ pub struct Settings {
     /// Do not show the track artwork visual behind waveform bars.
     #[serde(default)]
     pub disable_wave_background: bool,
+    /// Disable UI animations (wave cascading, pulsing glows, floating particles).
+    #[serde(default)]
+    pub disable_animations: bool,
     /// Gains of the equalizer's six bands, dB.
     #[serde(default)]
     pub eq_gains: [f32; 6],
@@ -198,6 +221,7 @@ impl Default for Settings {
             disable_comments: false,
             disable_reactions: false,
             disable_wave_background: false,
+            disable_animations: false,
             eq_gains: [0.0; 6],
             autoplay: true,
             shuffle_style: ShuffleStyle::FewerRepeats,
@@ -228,9 +252,22 @@ pub fn valid_proxy(s: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(s.trim()) else {
         return false;
     };
-    matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
-        && url.host_str().is_some_and(|h| !h.is_empty())
-        && url.port().is_some()
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return false;
+    }
+    if url.host_str().is_none_or(|h| h.is_empty()) {
+        return false;
+    }
+    if url.port().is_some() {
+        return true;
+    }
+    // In url::Url, explicit default ports (e.g. :80 for http or :443 for https) return None from url.port().
+    let trimmed = s.trim().trim_end_matches('/');
+    if let Some((_, port_str)) = trimmed.rsplit_once(':') {
+        port_str.parse::<u16>().is_ok()
+    } else {
+        false
+    }
 }
 
 /// "Open Wavify automatically after you log into the computer": the
@@ -313,6 +350,10 @@ pub fn auth_pending_path() -> PathBuf {
 
 pub fn history_path() -> PathBuf {
     config_dir().join("history.json")
+}
+
+pub fn activity_store_path() -> PathBuf {
+    config_dir().join("activities.json")
 }
 
 pub fn playback_path() -> PathBuf {
@@ -440,6 +481,7 @@ pub fn register_sc_protocol() -> std::io::Result<()> {
 }
 
 pub const REDIRECT_URI: &str = "https://soundcloud.com/auth_mobile_callback";
+pub const APP_REDIRECT_URI: &str = "sc://auth";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Token {
@@ -455,7 +497,7 @@ impl Token {
             access_token: resp.access_token.clone(),
             refresh_token: resp.refresh_token.clone().unwrap_or_default(),
             scope: resp.scope.clone().unwrap_or_default(),
-            expires_at_ms: now_ms() + resp.expires_in.unwrap_or(2159999) as u64 * 1000,
+            expires_at_ms: now_ms() + resp.expires_in.unwrap_or(2159999) * 1000,
         }
     }
 
@@ -532,5 +574,233 @@ impl Settings {
 
     pub fn save(&self) {
         save_settings(self)
+    }
+}
+
+/// Creates a clean, safe filename from track artist and title for disk downloads.
+/// Removes path separators, illegal OS characters, Windows reserved device names,
+/// and trailing dots/spaces, ensuring safe filesystem operations on Windows, macOS, and Linux.
+pub fn sanitize_download_filename(artist: &str, title: &str) -> String {
+    const FORBIDDEN_CHARS: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+    const RESERVED_NAMES: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+
+    let clean = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if FORBIDDEN_CHARS.contains(&c) || c.is_control() {
+                out.push('_');
+            } else {
+                out.push(c);
+            }
+        }
+        let trimmed = out.trim().trim_end_matches('.').trim();
+        trimmed.to_string()
+    };
+
+    let a = clean(artist);
+    let t = clean(title);
+    let safe_artist = if a.is_empty() { "Unknown Artist" } else { &a };
+    let safe_title = if t.is_empty() { "Untitled Track" } else { &t };
+
+    let mut base = format!("{safe_artist} - {safe_title}");
+    if RESERVED_NAMES.iter().any(|&r| base.eq_ignore_ascii_case(r)) {
+        base = format!("_{base}");
+    }
+    // Cap base name to prevent exceeding Windows MAX_PATH
+    if base.len() > 180 {
+        base.truncate(180);
+        base = base.trim_end().trim_end_matches('.').to_string();
+    }
+    base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_proxy_checks() {
+        assert!(valid_proxy("http://127.0.0.1:8080"));
+        assert!(valid_proxy("https://proxy.example.com:443"));
+        assert!(valid_proxy("socks5://10.0.0.1:1080"));
+        assert!(valid_proxy("socks5h://user:pass@192.168.1.1:9050"));
+        // Trimmed whitespace
+        assert!(valid_proxy("  http://127.0.0.1:8080  \n"));
+
+        // Invalid schemes
+        assert!(!valid_proxy("ftp://127.0.0.1:21"));
+        assert!(!valid_proxy("ws://127.0.0.1:8080"));
+        // Missing port
+        assert!(!valid_proxy("http://127.0.0.1"));
+        assert!(!valid_proxy("https://example.com"));
+        // Missing host
+        assert!(!valid_proxy("http://:8080"));
+        // Not a URL
+        assert!(!valid_proxy("not_a_url"));
+        assert!(!valid_proxy(""));
+    }
+
+    #[test]
+    fn test_sanitize_download_filename_rules() {
+        // Standard clean name
+        assert_eq!(
+            sanitize_download_filename("Skrillex", "Bangarang"),
+            "Skrillex - Bangarang"
+        );
+        // Forbidden characters replaced with '_'
+        assert_eq!(
+            sanitize_download_filename("Artist/Slash:Colon", "Title?Star*Quote\"Pipe|End"),
+            "Artist_Slash_Colon - Title_Star_Quote_Pipe_End"
+        );
+        // Backslashes and angle brackets
+        assert_eq!(
+            sanitize_download_filename("<Band>", "Track\\1"),
+            "_Band_ - Track_1"
+        );
+        // Empty inputs fall back safely
+        assert_eq!(
+            sanitize_download_filename("", ""),
+            "Unknown Artist - Untitled Track"
+        );
+        assert_eq!(
+            sanitize_download_filename("   ", "   ..."),
+            "Unknown Artist - Untitled Track"
+        );
+        // Trailing dots and spaces stripped
+        assert_eq!(
+            sanitize_download_filename("Artist...", "Track Name... "),
+            "Artist - Track Name"
+        );
+        // Windows reserved name handling
+        let res = sanitize_download_filename("CON", "AUX");
+        assert_eq!(res, "CON - AUX");
+        let single_con = sanitize_download_filename("", "CON");
+        assert!(!single_con.eq_ignore_ascii_case("CON"));
+    }
+
+    #[test]
+    fn test_settings_default_values() {
+        let s = Settings::default();
+        assert_eq!(s.library_width, 260.0);
+        assert_eq!(s.queue_width, 280.0);
+        assert_eq!(s.zoom, 1.0);
+        assert!(s.discord_rpc);
+        assert!(s.youtube_music);
+        assert!(s.autoplay);
+        assert!(!s.offline_mode);
+        assert!(!s.equalizer);
+        assert!(!s.mono_audio);
+        assert!(!s.normalize_volume);
+        assert_eq!(s.volume_level, VolumeLevel::Normal);
+        assert_eq!(s.shuffle_style, ShuffleStyle::FewerRepeats);
+        assert_eq!(s.open_at_login, OpenAtLogin::No);
+    }
+
+    #[test]
+    fn test_settings_json_serialization_roundtrip() {
+        let s = Settings {
+            zoom: 1.15,
+            crossfade_secs: 5,
+            mono_audio: true,
+            volume_level: VolumeLevel::Loud,
+            shuffle_style: ShuffleStyle::Standard,
+            open_at_login: OpenAtLogin::Minimized,
+            eq_gains: [1.5, -2.0, 3.0, 0.0, -1.0, 4.5],
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string_pretty(&s).expect("serialize settings");
+        let restored: Settings = serde_json::from_str(&json).expect("deserialize settings");
+
+        assert_eq!(restored.zoom, 1.15);
+        assert_eq!(restored.crossfade_secs, 5);
+        assert!(restored.mono_audio);
+        assert_eq!(restored.volume_level, VolumeLevel::Loud);
+        assert_eq!(restored.shuffle_style, ShuffleStyle::Standard);
+        assert_eq!(restored.open_at_login, OpenAtLogin::Minimized);
+        assert_eq!(restored.eq_gains, [1.5, -2.0, 3.0, 0.0, -1.0, 4.5]);
+    }
+
+    #[test]
+    fn test_private_session_check() {
+        let mut s = Settings::default();
+        assert!(!s.private_session());
+
+        s.private_until_ms = Some(u64::MAX);
+        assert!(s.private_session());
+
+        s.private_until_ms = Some(now_ms() + 60_000);
+        assert!(s.private_session());
+
+        s.private_until_ms = Some(now_ms().saturating_sub(60_000));
+        assert!(!s.private_session());
+    }
+
+    #[test]
+    fn test_token_expiration_logic() {
+        let current = now_ms();
+        let valid_token = Token {
+            access_token: "test_tok".into(),
+            refresh_token: "ref_tok".into(),
+            scope: "all".into(),
+            expires_at_ms: current + 120_000,
+        };
+        assert!(!valid_token.expired());
+
+        // Within 60 seconds buffer
+        let expiring_soon = Token {
+            expires_at_ms: current + 30_000,
+            ..valid_token.clone()
+        };
+        assert!(expiring_soon.expired());
+
+        // Already expired
+        let expired_token = Token {
+            expires_at_ms: current.saturating_sub(10_000),
+            ..valid_token
+        };
+        assert!(expired_token.expired());
+    }
+
+    #[test]
+    fn test_enums_serde_values() {
+        assert_eq!(
+            serde_json::to_string(&VolumeLevel::Loud).unwrap(),
+            "\"loud\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VolumeLevel::Normal).unwrap(),
+            "\"normal\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VolumeLevel::Quiet).unwrap(),
+            "\"quiet\""
+        );
+
+        assert_eq!(
+            serde_json::to_string(&ShuffleStyle::FewerRepeats).unwrap(),
+            "\"fewer_repeats\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ShuffleStyle::Standard).unwrap(),
+            "\"standard\""
+        );
+
+        assert_eq!(
+            serde_json::to_string(&ArtistSort::Tracks).unwrap(),
+            "\"tracks\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ArtistSort::Subscribers).unwrap(),
+            "\"subscribers\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ArtistSort::Alphabet).unwrap(),
+            "\"alphabet\""
+        );
     }
 }

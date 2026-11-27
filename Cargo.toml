@@ -20,7 +20,9 @@ path = "src/bin/test_all_soundcloud.rs"
 iced = { version = "0.13.1", features = ["image", "tokio", "canvas", "advanced"] }
 image = { version = "0.24", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json", "socks", "blocking"] }
+# Rustls also works when Windows Schannel has no usable credential context
+# (SEC_E_NO_CREDENTIALS), which otherwise breaks audio and artwork HTTPS.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks", "blocking"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -31,6 +33,7 @@ directories = "5"
 # Use Symphonia's Rust decoders for all supported formats. This avoids
 # minimp3-sys' C build and its extra MinGW compiler dependency.
 rodio = { version = "=0.19.0", default-features = false, features = ["symphonia-all"] }
+symphonia = { version = "0.5.5", default-features = false }
 futures-util = "0.3"
 anyhow = "1"
 hex = "0.4"
@@ -51,6 +54,9 @@ windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_Fou
 # step, so menus, toasts and labels drew empty.
 [patch.crates-io]
 iced_wgpu = { path = "vendor/iced_wgpu" }
+webview2-com-sys = { path = "vendor/webview2-com-sys" }
+# Preserve MediaSource length/seekability for SoundCloud's AAC/fMP4 streams.
+rodio = { path = "vendor/rodio" }
 
 [profile.release]
 lto = true

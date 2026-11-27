@@ -19,3 +19,9 @@ test_run_results.log
 Thumbs.db
 [Dd]esktop.ini
 .DS_Store
+
+# Isolated local APK analysis dependencies
+.tools/
+
+Wavify-debug.cmd
+diagnostics/

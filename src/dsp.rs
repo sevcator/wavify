@@ -89,7 +89,10 @@ enum Shape {
 
 impl Biquad {
     fn new(shape: Shape, freq: f32, gain_db: f32, rate: f32) -> Option<Biquad> {
-        if gain_db.abs() < 0.05 || freq >= rate * 0.49 {
+        if !gain_db.is_finite() || !freq.is_finite() || !rate.is_finite() {
+            return None;
+        }
+        if gain_db.abs() < 0.05 || freq <= 0.0 || rate <= 0.0 || freq >= rate * 0.49 {
             return None;
         }
         let a = 10f32.powf(gain_db / 40.0);
@@ -132,6 +135,9 @@ impl Biquad {
                 }
             }
         };
+        if a0.abs() < 1e-9 || !a0.is_finite() {
+            return None;
+        }
         Some(Biquad {
             b0: b0 / a0,
             b1: b1 / a0,
@@ -307,6 +313,10 @@ where
         }
         // a soft limit instead of clipping what the boosts pushed over
         for s in frame.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+                continue;
+            }
             let a = s.abs();
             if a > 0.9 {
                 *s = s.signum() * (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh());
@@ -339,10 +349,7 @@ where
 {
     fn current_frame_len(&self) -> Option<usize> {
         let buffered = self.len - self.idx;
-        match self.inner.current_frame_len() {
-            Some(n) => Some(n + buffered),
-            None => None,
-        }
+        self.inner.current_frame_len().map(|n| n + buffered)
     }
 
     fn channels(&self) -> u16 {
@@ -363,5 +370,192 @@ where
 
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dsp_params_default_state() {
+        let p = DspParams::default();
+        assert!(!p.eq_on.load(Ordering::Relaxed));
+        assert!(!p.mono.load(Ordering::Relaxed));
+        assert!(!p.normalize.load(Ordering::Relaxed));
+        assert_eq!(p.target.load(Ordering::Relaxed), NORMAL_RMS.to_bits());
+        assert_eq!(p.version.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_dsp_params_mutations() {
+        let p = DspParams::default();
+
+        p.set_eq(true, [3.0, -2.5, 6.0, -1.0, 0.0, 15.0]);
+        assert!(p.eq_on.load(Ordering::Relaxed));
+        assert_eq!(p.version.load(Ordering::Relaxed), 1);
+        // Band 5 was 15.0 dB, which must clamp to EQ_RANGE_DB (12.0)
+        let last_gain = f32::from_bits(p.eq_gains[5].load(Ordering::Relaxed));
+        assert_eq!(last_gain, EQ_RANGE_DB);
+
+        p.set_mono(true);
+        assert!(p.mono.load(Ordering::Relaxed));
+        assert_eq!(p.version.load(Ordering::Relaxed), 2);
+
+        p.set_normalize(true, LOUD_RMS);
+        assert!(p.normalize.load(Ordering::Relaxed));
+        assert_eq!(p.target.load(Ordering::Relaxed), LOUD_RMS.to_bits());
+        assert_eq!(p.version.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn test_biquad_creation_and_bounds() {
+        let rate = 44100.0;
+        // Low shelf filter
+        let ls = Biquad::new(Shape::LowShelf, 60.0, 3.0, rate);
+        assert!(ls.is_some());
+
+        // Peak filter
+        let pk = Biquad::new(Shape::Peak, 1000.0, -4.0, rate);
+        assert!(pk.is_some());
+
+        // High shelf filter
+        let hs = Biquad::new(Shape::HighShelf, 15000.0, 2.0, rate);
+        assert!(hs.is_some());
+
+        // Gain below audible threshold (<0.05 dB) is bypassed (returns None)
+        assert!(Biquad::new(Shape::Peak, 1000.0, 0.02, rate).is_none());
+        assert!(Biquad::new(Shape::Peak, 1000.0, -0.01, rate).is_none());
+
+        // Frequency at or above Nyquist (rate * 0.49) returns None
+        assert!(Biquad::new(Shape::Peak, 22000.0, 3.0, 44100.0).is_none());
+
+        // Non-finite or non-positive frequency or rate returns None safely
+        assert!(Biquad::new(Shape::Peak, 0.0, 3.0, rate).is_none());
+        assert!(Biquad::new(Shape::Peak, -100.0, 3.0, rate).is_none());
+        assert!(Biquad::new(Shape::Peak, 1000.0, 3.0, 0.0).is_none());
+        assert!(Biquad::new(Shape::Peak, 1000.0, 3.0, -44100.0).is_none());
+        assert!(Biquad::new(Shape::Peak, f32::NAN, 3.0, rate).is_none());
+        assert!(Biquad::new(Shape::Peak, 1000.0, f32::INFINITY, rate).is_none());
+    }
+
+    #[test]
+    fn test_biquad_filtering_stability() {
+        let mut filter = Biquad::new(Shape::Peak, 1000.0, 6.0, 44100.0).unwrap();
+        let mut out = Vec::new();
+        // Feed impulse followed by zeros
+        out.push(filter.run(1.0));
+        for _ in 0..1000 {
+            out.push(filter.run(0.0));
+        }
+
+        // All samples must be finite and decay towards 0
+        for s in &out {
+            assert!(s.is_finite());
+        }
+        assert!(out.last().unwrap().abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_soft_limiter_behavior() {
+        let soft_limit = |mut s: f32| -> f32 {
+            if !s.is_finite() {
+                return 0.0;
+            }
+            let a = s.abs();
+            if a > 0.9 {
+                s = s.signum() * (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh());
+            }
+            s
+        };
+
+        // Within linear zone (<= 0.9) samples are unaltered
+        assert_eq!(soft_limit(0.0), 0.0);
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert_eq!(soft_limit(-0.8), -0.8);
+        assert_eq!(soft_limit(0.9), 0.9);
+
+        // Above 0.9 samples smoothly compress and strictly never exceed 1.0
+        let boosted = soft_limit(1.2);
+        assert!(boosted > 0.9);
+        assert!(boosted <= 1.0);
+
+        let negative_boosted = soft_limit(-1.5);
+        assert!(negative_boosted < -0.9);
+        assert!(negative_boosted >= -1.0);
+
+        let extreme = soft_limit(10.0);
+        assert!(extreme <= 1.0);
+
+        // NaN and Inf are zeroed out
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+        assert_eq!(soft_limit(f32::INFINITY), 0.0);
+        assert_eq!(soft_limit(f32::NEG_INFINITY), 0.0);
+    }
+
+    struct TestTone {
+        samples: Vec<f32>,
+        pos: usize,
+    }
+
+    impl Iterator for TestTone {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            if self.pos < self.samples.len() {
+                let s = self.samples[self.pos];
+                self.pos += 1;
+                Some(s)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Source for TestTone {
+        fn current_frame_len(&self) -> Option<usize> {
+            Some(self.samples.len() - self.pos)
+        }
+        fn channels(&self) -> u16 {
+            2
+        }
+        fn sample_rate(&self) -> u32 {
+            44100
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    #[test]
+    fn test_dsp_passthrough_when_inactive() {
+        let input = vec![0.1, 0.2, -0.3, 0.4, 0.5, -0.6];
+        let tone = TestTone {
+            samples: input.clone(),
+            pos: 0,
+        };
+        let params = Arc::new(DspParams::default());
+        let dsp = Dsp::new(tone, params);
+        let output: Vec<f32> = dsp.collect();
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn test_dsp_mono_downmix() {
+        // Stereo pairs: (1.0, 0.0), (-0.5, 0.5)
+        let input = vec![1.0, 0.0, -0.5, 0.5];
+        let tone = TestTone {
+            samples: input,
+            pos: 0,
+        };
+        let params = Arc::new(DspParams::default());
+        params.set_mono(true);
+        let dsp = Dsp::new(tone, params);
+        let output: Vec<f32> = dsp.collect();
+        // Left and right channels of each frame become the average
+        assert_eq!(output.len(), 4);
+        assert!((output[0] - 0.5).abs() < 1e-5);
+        assert!((output[1] - 0.5).abs() < 1e-5);
+        assert!((output[2] - 0.0).abs() < 1e-5);
+        assert!((output[3] - 0.0).abs() < 1e-5);
     }
 }

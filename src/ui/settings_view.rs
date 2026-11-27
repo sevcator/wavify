@@ -25,6 +25,7 @@ pub enum Pref {
     DisableComments(bool),
     DisableReactions(bool),
     DisableWaveBackground(bool),
+    DisableAnimations(bool),
     /// A band dragged on the equalizer's graph (saved when let go).
     EqBand(usize, f32),
     EqPreset(usize),
@@ -310,15 +311,21 @@ impl App {
                         self.comments_loading = true;
                         reloads.push(Task::perform(
                             fetch_comments(track_id, self.settings.offline_mode),
-                            |r| Message::CommentsLoaded(r.map_err(|e| e.to_string())),
+                            move |r| {
+                                Message::CommentsLoaded(track_id, r.map_err(|e| e.to_string()))
+                            },
                         ));
                     }
                     if let Some(track_id) = self.track_page.as_ref().map(|page| page.track.id) {
                         reloads.push(Task::perform(
                             fetch_inspector_comments(track_id),
-                            |r| match r {
-                                Ok(comments) => Message::TrackPageCommentsLoaded(Ok(comments)),
-                                Err(e) => Message::TrackPageCommentsLoaded(Err(e.to_string())),
+                            move |r| match r {
+                                Ok(comments) => {
+                                    Message::TrackPageCommentsLoaded(track_id, Ok(comments))
+                                }
+                                Err(e) => {
+                                    Message::TrackPageCommentsLoaded(track_id, Err(e.to_string()))
+                                }
                             },
                         ));
                     }
@@ -359,6 +366,9 @@ impl App {
                 {
                     task = self.load_wave_visual(&track);
                 }
+            }
+            Pref::DisableAnimations(on) => {
+                self.settings.disable_animations = on;
             }
             Pref::EqBand(band, db) => {
                 if let Some(g) = self.settings.eq_gains.get_mut(band) {
@@ -812,6 +822,17 @@ impl App {
             ),
         ));
         playback.push(settings_row(
+            "playback animations motion wave spawning cascade glow".into(),
+            settings_label(
+                "UI animations",
+                Some("Smooth wave cascading, breathing playhead pulse, and motion effects."),
+            ),
+            settings_switch(
+                !s.disable_animations,
+                Message::SetPref(Pref::DisableAnimations(!s.disable_animations)),
+            ),
+        ));
+        playback.push(settings_row(
             format!("playback track speeds playback speed saved reset {speeds_desc}"),
             settings_label("Track speeds", Some(&speeds_desc)),
             settings_outline_btn("Reset", (speeds > 0).then_some(Message::ClearTrackSpeeds)),
@@ -980,6 +1001,20 @@ impl App {
                         self.storage
                             .is_some_and(|(cache, _)| cache > 0)
                             .then_some(Message::ClearCache),
+                    ),
+                ),
+                settings_row(
+                    "storage history clear cloud listening contexts soundcloud".into(),
+                    settings_label(
+                        "SoundCloud listening history",
+                        Some(
+                            "Purge listening history and recently-played contexts from your SoundCloud account",
+                        ),
+                    ),
+                    settings_outline_btn(
+                        "Clear SoundCloud history",
+                        (self.state.authenticated && !self.settings.offline_mode)
+                            .then_some(Message::ClearListeningHistory),
                     ),
                 ),
                 settings_row(

@@ -229,10 +229,7 @@ impl IpcConnection {
             Ok((_op, resp)) => {
                 if resp.contains("\"evt\":\"ERROR\"") || resp.contains("\"code\":") {
                     log_rpc(&format!("SET_ACTIVITY error response: {resp}"));
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "Discord returned error",
-                    ))
+                    Err(std::io::Error::other("Discord returned error"))
                 } else {
                     log_rpc("SET_ACTIVITY acknowledged by Discord");
                     Ok(())
@@ -423,7 +420,7 @@ fn run_rpc_worker(rx: Receiver<RpcCommand>) {
             Ok(RpcCommand::Update(data, speed)) => {
                 let changed = current_activity
                     .as_ref()
-                    .map_or(true, |cur| cur.data != data || cur.speed != speed);
+                    .is_none_or(|cur| cur.data != data || cur.speed != speed);
                 if changed {
                     current_activity = Some(CurrentActivity {
                         data,

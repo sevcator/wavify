@@ -1,9 +1,10 @@
 // The shared modules come from the library crate (lib.rs), so they are
 // compiled once for the app and the test binaries.
 use wavify::{
-    alt_source, api, auth, config, console, cookie_auth, discord_rpc, dlog, log, proxy_pool, sc_web,
+    alt_source, api, auth, config, console, cookie_auth, discord_rpc, dlog, log, proxy_pool,
 };
 
+mod captcha_window;
 mod dropdown;
 mod dsp;
 mod login_window;
@@ -26,7 +27,7 @@ fn main() {
     let helper_process = args.iter().any(|arg| {
         matches!(
             arg.as_str(),
-            "--selftest" | "--login" | "--yt-login" | "--yt-player" | "--sc-bridge"
+            "--selftest" | "--login" | "--yt-login" | "--yt-player" | "--sc-captcha"
         )
     });
     let auth_callback = args
@@ -48,7 +49,7 @@ fn main() {
             ("--login", "login"),
             ("--yt-login", "yt-login"),
             ("--yt-player", "yt-player"),
-            ("--sc-bridge", "sc-bridge"),
+            ("--sc-captcha", "sc-captcha"),
         ]
         .iter()
         .find(|(flag, _)| args.iter().any(|a| a == flag))
@@ -86,9 +87,16 @@ fn main() {
         yt_web::run_player();
     }
 
-    // Child process: hidden SoundCloud WebView2 bridge for mutation operations
-    if args.iter().any(|a| a == "--sc-bridge") {
-        sc_web::run_bridge();
+    // Child process: visible DataDome captcha window.
+    // Spawned by ScBridge when a write is challenged by DataDome.
+    if args.iter().any(|a| a == "--sc-captcha") {
+        let url = args
+            .iter()
+            .skip_while(|a| *a != "--sc-captcha")
+            .nth(1)
+            .cloned()
+            .unwrap_or_default();
+        captcha_window::run_captcha(&url);
     }
 
     // Child process: embedded WebView2 login window. Writes token.json then exits.

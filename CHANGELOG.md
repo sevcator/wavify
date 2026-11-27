@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Fixed AAC/MP4 playback for streamed and cached SoundCloud tracks.
+- Fixed Windows TLS failures that prevented audio and track artwork downloads.
+- Fixed artwork retries getting stuck after a temporary network failure.
+
 ## 0.2.0
 
 - Expanded SoundCloud support and added system tray controls.

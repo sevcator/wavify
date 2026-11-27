@@ -21,6 +21,7 @@ const SCRIPT: &str = r#"
   };
   if (top) {
     window.addEventListener('message', (e) => {
+      if (e.origin && !e.origin.endsWith('soundcloud.com') && !e.origin.endsWith('youtube.com') && e.origin !== location.origin) return;
       if (e.data && typeof e.data.wavifyDebugLine === 'string') { try { window.ipc.postMessage(e.data.wavifyDebugLine); } catch (x) {} }
     }, true);
   }

@@ -13,7 +13,7 @@ pub fn repository() -> Option<&'static str> {
 pub struct Release {
     pub version: String,
     pub notes: String,
-    installer_url: String,
+    pub installer_url: String,
 }
 
 #[derive(Deserialize)]
@@ -82,12 +82,29 @@ pub async fn download_installer(release: Release) -> Result<PathBuf> {
 
 fn is_newer(candidate: &str, current: &str) -> bool {
     fn parts(version: &str) -> Option<[u64; 3]> {
+        let clean = version.trim_start_matches('v');
+        let semver_core = clean.split(['-', '+']).next()?;
         let mut values = [0; 3];
-        let mut parsed = version.split('.');
+        let mut parsed = semver_core.split('.');
         for value in &mut values {
             *value = parsed.next()?.parse().ok()?;
         }
-        parsed.next().is_none().then_some(values)
+        Some(values)
     }
     matches!((parts(candidate), parts(current)), (Some(next), Some(now)) if next > now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_standard_and_prerelease_tags() {
+        assert!(is_newer("0.3.0", "0.2.0"));
+        assert!(is_newer("v0.3.0", "0.2.0"));
+        assert!(is_newer("0.2.1-beta.1", "0.2.0"));
+        assert!(!is_newer("0.2.0", "0.2.0"));
+        assert!(!is_newer("0.1.9", "0.2.0"));
+        assert!(!is_newer("invalid", "0.2.0"));
+    }
 }

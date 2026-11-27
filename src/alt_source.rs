@@ -213,7 +213,7 @@ pub async fn find_on_youtube_music(track: &Track) -> Result<YtSong> {
         };
         let ms = meta.rsplit('•').next().map(clock_ms).unwrap_or(0);
         if let Some(diff) = same_song(&artist, &title, orig_ms, &format!("{name} {meta}"), ms) {
-            if best.as_ref().map_or(true, |(d, _)| diff < *d) {
+            if best.as_ref().is_none_or(|(d, _)| diff < *d) {
                 let by = meta.split('•').next().unwrap_or("").trim().to_string();
                 best = Some((
                     diff,

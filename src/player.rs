@@ -73,6 +73,8 @@ struct PipeSource {
     /// The player's generation counter, and its value for this pipe's track.
     generation: Arc<AtomicU64>,
     my_gen: u64,
+    /// Set once open_decoder finishes probing the stream format.
+    probed: Arc<AtomicBool>,
 }
 
 impl PipeSource {
@@ -89,6 +91,9 @@ impl PipeSource {
 
 impl Read for PipeSource {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         loop {
             let avail = self.available();
             if self.pos < avail {
@@ -107,6 +112,22 @@ impl Read for PipeSource {
             }
             // wait for more data
             std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+impl symphonia::core::io::MediaSource for PipeSource {
+    fn is_seekable(&self) -> bool {
+        // A fragmented MP4 must be probed as a stream until its final length
+        // is known. Once probed, seeking within the growing stream is fully supported.
+        self.done.load(Ordering::Relaxed) || self.is_stale() || self.probed.load(Ordering::Relaxed)
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        if self.done.load(Ordering::Relaxed) || self.is_stale() {
+            Some(self.available() as u64)
+        } else {
+            None
         }
     }
 }
@@ -137,11 +158,16 @@ impl Seek for PipeSource {
         // skips big blocks by seeking and doesn't check where it landed). An
         // end-relative seek waits above until the loader provides a real end.
         if !self.done.load(Ordering::Relaxed) {
+            let mut waited_ms = 0;
             while target > self.available() as i64
                 && !self.done.load(Ordering::Relaxed)
                 && !self.is_stale()
             {
                 std::thread::sleep(Duration::from_millis(15));
+                waited_ms += 15;
+                if waited_ms >= 3000 {
+                    break;
+                }
             }
         }
         self.pos = target.clamp(0, self.available() as i64) as usize;
@@ -169,6 +195,7 @@ fn blocking_client(proxy: Option<&str>) -> reqwest::blocking::Client {
 }
 
 /// Spawn a thread that downloads all sources sequentially into the pipe.
+#[allow(clippy::too_many_arguments)]
 fn start_loader(
     keep: Arc<AtomicBool>,
     client: reqwest::blocking::Client,
@@ -316,6 +343,65 @@ enum PlaybackState {
     Paused(u64),
 }
 
+struct EofMonitor<S> {
+    inner: S,
+    reached_eof: Arc<AtomicBool>,
+}
+
+impl<S> Iterator for EofMonitor<S>
+where
+    S: Source,
+    S::Item: rodio::Sample,
+{
+    type Item = S::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.inner.next();
+        if item.is_none() {
+            self.reached_eof.store(true, Ordering::SeqCst);
+        }
+        item
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<S> Source for EofMonitor<S>
+where
+    S: Source,
+    S::Item: rodio::Sample,
+{
+    #[inline]
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    #[inline]
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    #[inline]
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.reached_eof.store(false, Ordering::SeqCst);
+        self.inner.try_seek(pos)
+    }
+}
+
 /// Wraps a decoder with a track-time clock: the position is read on the
 /// decoder, before the sink's speed stage, so it stays in track time at any
 /// speed. (The sink's own get_pos counts played-out time, i.e. track time
@@ -327,12 +413,16 @@ enum PlaybackState {
 /// and in track time. Sink::try_seek made the command loop wait until the
 /// seek was done: on a stream, until the download reached the target, and
 /// forever once the output device was gone.
+#[allow(clippy::too_many_arguments)]
 fn with_track_clock<S>(
     src: S,
     pos_ms: &Arc<AtomicU64>,
     generation: &Arc<AtomicU64>,
     my_gen: u64,
     seek: &SeekSlot,
+    last_seek_at_ms: &Arc<AtomicU64>,
+    is_seeking: &Arc<AtomicBool>,
+    reached_eof: &Arc<AtomicBool>,
 ) -> impl Source<Item = S::Item> + Send + 'static
 where
     S: Source + Send + 'static,
@@ -341,21 +431,36 @@ where
     let pos_ms = pos_ms.clone();
     let generation = generation.clone();
     let seek = seek.clone();
+    let last_seek_at_ms = last_seek_at_ms.clone();
+    let is_seeking = is_seeking.clone();
+    let reached_eof_seek = reached_eof.clone();
+    let reached_eof_monitor = reached_eof.clone();
     // 5ms, like the sink's own controls: a seek made while paused is applied
     // as soon as playback resumes.
-    src.track_position()
+    let tp = src.track_position()
         .periodic_access(Duration::from_millis(5), move |tp| {
             // take() and unlock before seeking, which may wait for data
             let target = seek.try_lock().ok().and_then(|mut s| s.take());
             if let Some(to) = target {
+                reached_eof_seek.store(false, Ordering::SeqCst);
                 if let Err(e) = tp.try_seek(to) {
                     crate::log!("player: seek FAILED: {e}");
                 }
+                is_seeking.store(false, Ordering::SeqCst);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                last_seek_at_ms.store(now, Ordering::SeqCst);
             }
             if generation.load(Ordering::Relaxed) == my_gen {
                 pos_ms.store(tp.get_pos().as_millis() as u64, Ordering::Relaxed);
             }
-        })
+        });
+    EofMonitor {
+        inner: tp,
+        reached_eof: reached_eof_monitor,
+    }
 }
 
 /// A track's pending seek target, taken by its track clock.
@@ -373,6 +478,26 @@ struct Shared {
     sink: Arc<Mutex<Option<Arc<Sink>>>>,
     dsp: Arc<crate::dsp::DspParams>,
     cache_audio: Arc<AtomicBool>,
+    last_seek_at_ms: Arc<AtomicU64>,
+    is_seeking: Arc<AtomicBool>,
+    reached_eof: Arc<AtomicBool>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Shared {
+            pos_ms: Arc::new(AtomicU64::new(0)),
+            ended: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(PlaybackState::Idle)),
+            generation: Arc::new(AtomicU64::new(0)),
+            sink: Arc::new(Mutex::new(None)),
+            dsp: Arc::new(crate::dsp::DspParams::default()),
+            cache_audio: Arc::new(AtomicBool::new(false)),
+            last_seek_at_ms: Arc::new(AtomicU64::new(0)),
+            is_seeking: Arc::new(AtomicBool::new(false)),
+            reached_eof: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl Shared {
@@ -388,6 +513,7 @@ struct Playback {
     sink: Arc<Sink>,
     seek: SeekSlot,
     fade_in: Option<Duration>,
+    reached_eof: Arc<AtomicBool>,
 }
 
 /// The audio output. A WASAPI stream whose device goes away (headphones
@@ -469,12 +595,15 @@ fn begin_track(
     *sh.state.lock().unwrap() = PlaybackState::Loading(gen);
     sh.ended.store(false, Ordering::SeqCst);
     sh.pos_ms.store(0, Ordering::SeqCst);
+    sh.is_seeking.store(false, Ordering::SeqCst);
+    sh.reached_eof.store(false, Ordering::SeqCst);
+    sh.last_seek_at_ms.store(0, Ordering::SeqCst);
     // A fresh sink per track instead of stop() + append() on one sink:
     // append() on a stopped sink waits for the old source to end, and if that
     // source or the output device was stuck, the player thread hung for good.
     // Dropping a sink only flags it stopped.
     drop(sh.sink.lock().unwrap().take());
-    if output.as_ref().map_or(true, Output::is_lost) {
+    if output.as_ref().is_none_or(Output::is_lost) {
         if output.is_some() {
             crate::log!("player: audio output lost or changed, reopening");
         }
@@ -501,6 +630,7 @@ fn begin_track(
         sink,
         seek: Arc::new(Mutex::new(None)),
         fade_in,
+        reached_eof: sh.reached_eof.clone(),
     })
 }
 
@@ -515,7 +645,16 @@ where
     if *st != PlaybackState::Loading(t.gen) {
         return false;
     }
-    let clocked = with_track_clock(dec, &sh.pos_ms, &sh.generation, t.gen, &t.seek);
+    let clocked = with_track_clock(
+        dec,
+        &sh.pos_ms,
+        &sh.generation,
+        t.gen,
+        &t.seek,
+        &sh.last_seek_at_ms,
+        &sh.is_seeking,
+        &t.reached_eof,
+    );
     let staged = crate::dsp::Dsp::new(clocked.convert_samples::<f32>(), sh.dsp.clone());
     let src: Box<dyn Source<Item = f32> + Send> = match t.fade_in {
         Some(d) => Box::new(staged.fade_in(d)),
@@ -567,7 +706,7 @@ fn spawn_decoder(
 }
 
 /// A decoder for the track's disk-cached audio, if there is a usable file.
-fn open_cached(track_id: i64) -> Option<Decoder<std::io::BufReader<std::fs::File>>> {
+fn open_cached(track_id: i64) -> Option<Decoder<std::fs::File>> {
     let cache_path = crate::config::cached_audio_path(track_id);
     if !cache_path
         .metadata()
@@ -588,12 +727,11 @@ fn open_cached(track_id: i64) -> Option<Decoder<std::io::BufReader<std::fs::File
 
 /// Decode cached media without allowing a decoder panic to kill the command
 /// thread. Symphonia can panic on unusual or malformed media during probing.
-fn decode_cached_file(
-    path: &std::path::Path,
-) -> Result<Decoder<std::io::BufReader<std::fs::File>>, String> {
+fn decode_cached_file(path: &std::path::Path) -> Result<Decoder<std::fs::File>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let reader = std::io::BufReader::new(file);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Decoder::new(reader))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Decoder::new_with_media_source(file)
+    })) {
         Ok(Ok(decoder)) => Ok(decoder),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err("decoder panicked while opening cached audio".to_string()),
@@ -602,15 +740,7 @@ fn decode_cached_file(
 
 pub fn spawn() -> Result<PlayerHandle> {
     let (tx, mut rx) = mpsc::unbounded_channel::<PlayerCommand>();
-    let sh = Shared {
-        pos_ms: Arc::new(AtomicU64::new(0)),
-        ended: Arc::new(AtomicBool::new(false)),
-        state: Arc::new(Mutex::new(PlaybackState::Idle)),
-        generation: Arc::new(AtomicU64::new(0)),
-        sink: Arc::new(Mutex::new(None)),
-        dsp: Arc::new(crate::dsp::DspParams::default()),
-        cache_audio: Arc::new(AtomicBool::new(false)),
-    };
+    let sh = Shared::default();
     let handle_pos = sh.pos_ms.clone();
     let handle_dsp = sh.dsp.clone();
     let handle_cache = sh.cache_audio.clone();
@@ -657,14 +787,23 @@ pub fn spawn() -> Result<PlayerHandle> {
                     if sink.is_paused() || !sink.empty() {
                         continue;
                     }
-                    let cur_pos = sh.pos_ms.load(Ordering::Relaxed);
-                    // Safety: Only declare natural end-of-track if it has played for at least 1200ms.
-                    // An empty sink at 0ms or <1200ms means it is still transitioning or buffering.
-                    if cur_pos >= 1200 {
-                        *st = PlaybackState::Idle;
-                        sh.ended.store(true, Ordering::SeqCst);
-                        crate::log!("player: track finished naturally at {cur_pos}ms (gen {gen})");
+                    if sh.is_seeking.load(Ordering::Relaxed) {
+                        continue;
                     }
+                    if !sh.reached_eof.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    if now.saturating_sub(sh.last_seek_at_ms.load(Ordering::Relaxed)) < 500 {
+                        continue;
+                    }
+                    let cur_pos = sh.pos_ms.load(Ordering::Relaxed);
+                    *st = PlaybackState::Idle;
+                    sh.ended.store(true, Ordering::SeqCst);
+                    crate::log!("player: track finished naturally at {cur_pos}ms (gen {gen})");
                 }
             });
         }
@@ -822,7 +961,7 @@ pub fn spawn() -> Result<PlayerHandle> {
                                     if let Ok(b) = buf2.lock() {
                                         // shorter than its Content-Length: cut off too
                                         let whole = complete
-                                            && expected.map_or(true, |n| n == b.len() as u64);
+                                            && expected.is_none_or(|n| n == b.len() as u64);
                                         if !whole {
                                             crate::log!("player: download incomplete ({} bytes), not cached", b.len());
                                         } else if b.len() > 10000 && !cache_path.exists() {
@@ -851,6 +990,7 @@ pub fn spawn() -> Result<PlayerHandle> {
                         done,
                         generation: sh.generation.clone(),
                         my_gen: t.gen,
+                        probed: Arc::new(AtomicBool::new(false)),
                     };
                     spawn_decoder(&sh, t, src, "single stream", track_id);
                 }
@@ -908,6 +1048,7 @@ pub fn spawn() -> Result<PlayerHandle> {
                         done,
                         generation: sh.generation.clone(),
                         my_gen: t.gen,
+                        probed: Arc::new(AtomicBool::new(false)),
                     };
                     spawn_decoder(&sh, t, src, "chunked stream", track_id);
                 }
@@ -979,6 +1120,14 @@ pub fn spawn() -> Result<PlayerHandle> {
                 // the sink's speed stage, so it stays in track time. Nothing
                 // here waits for the seek (see with_track_clock).
                 PlayerCommand::SeekMs(ms) => {
+                    sh.is_seeking.store(true, Ordering::SeqCst);
+                    sh.reached_eof.store(false, Ordering::SeqCst);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    sh.last_seek_at_ms.store(now, Ordering::SeqCst);
+                    sh.ended.store(false, Ordering::SeqCst);
                     sh.pos_ms.store(ms, Ordering::Relaxed);
                     *seek.lock().unwrap() = Some(Duration::from_millis(ms));
                     crate::log!("player: seek to {ms}ms");
@@ -1031,37 +1180,200 @@ fn open_decoder(src: PipeSource) -> Result<Decoder<PipeSource>> {
         is_mp3
     );
 
-    if is_mp3 {
+    let probed = src.probed.clone();
+    let decoder = if is_mp3 {
         // Fix #3: catch_unwind guards against any rodio/symphonia internal panics.
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Decoder::new_mp3(src)));
-        return match result {
-            Ok(Ok(dec)) => Ok(dec),
+        match result {
+            Ok(Ok(dec)) => Ok::<Decoder<PipeSource>, anyhow::Error>(dec),
             Ok(Err(e)) => anyhow::bail!("mp3 decode init failed: {e}"),
             Err(_) => anyhow::bail!("mp3 decoder panicked during initialization"),
-        };
-    }
-    if is_mp4 {
-        // fMP4 (MPEG-4 AAC in fragmented MP4): use generic decoder
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Decoder::new(src)));
-        return match result {
-            Ok(Ok(dec)) => Ok(dec),
+        }
+    } else if is_mp4 {
+        // Preserve the growing pipe's actual seekability and length. Rodio's
+        // generic Read+Seek adapter discards them and MP4 probing panics.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Decoder::new_with_media_source(src)
+        }));
+        match result {
+            Ok(Ok(dec)) => Ok::<Decoder<PipeSource>, anyhow::Error>(dec),
             Ok(Err(e)) => anyhow::bail!("fMP4 decode init failed: {e}"),
             Err(_) => anyhow::bail!("fMP4 decoder panicked during initialization"),
-        };
-    }
-    // fallback: let symphonia probe all registered container/codec formats
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Decoder::new(src)));
-    match result {
-        Ok(Ok(dec)) => Ok(dec),
-        Ok(Err(e)) => anyhow::bail!("fallback decode init failed: {e}"),
-        Err(_) => anyhow::bail!("fallback decoder panicked during initialization"),
-    }
+        }
+    } else {
+        // fallback: let symphonia probe all registered container/codec formats
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Decoder::new(src)));
+        match result {
+            Ok(Ok(dec)) => Ok::<Decoder<PipeSource>, anyhow::Error>(dec),
+            Ok(Err(e)) => anyhow::bail!("fallback decode init failed: {e}"),
+            Err(_) => anyhow::bail!("fallback decoder panicked during initialization"),
+        }
+    }?;
+    probed.store(true, Ordering::Relaxed);
+    Ok(decoder)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AAC_SILENCE: &[u8] = include_bytes!("../tests/fixtures/aac-silence.mp4");
+
+    fn aac_pipe(done: Arc<AtomicBool>) -> PipeSource {
+        PipeSource {
+            buf: Arc::new(Mutex::new(AAC_SILENCE.to_vec())),
+            pos: 0,
+            done,
+            generation: Arc::new(AtomicU64::new(1)),
+            my_gen: 1,
+            probed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn aac_stream_starts_before_download_finishes() {
+        let done = Arc::new(AtomicBool::new(false));
+        let src = aac_pipe(done.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let decoder = std::thread::spawn(move || {
+            let samples = open_decoder(src).map(|decoder| decoder.take(4096).count());
+            let _ = tx.send(samples);
+        });
+        let started = rx.recv_timeout(Duration::from_secs(2));
+        // Release a broken decoder that waits for EOF, so a regression fails
+        // the test instead of leaving a blocked thread behind.
+        done.store(true, Ordering::Relaxed);
+        decoder.join().unwrap();
+        assert_eq!(started.expect("AAC must play before EOF").unwrap(), 4096);
+    }
+
+    #[test]
+    fn streaming_aac_seeks_before_and_after_done() {
+        let done = Arc::new(AtomicBool::new(false));
+        let src = aac_pipe(done.clone());
+        let mut decoder = open_decoder(src).unwrap();
+        let _ = decoder.by_ref().take(4096).count();
+        let res_before_done = decoder.try_seek(Duration::from_millis(0));
+        assert!(res_before_done.is_ok());
+        done.store(true, Ordering::Relaxed);
+        let res = decoder.try_seek(Duration::from_millis(0));
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn completed_aac_stream_decodes_and_seeks() {
+        let src = aac_pipe(Arc::new(AtomicBool::new(true)));
+        let mut decoder = open_decoder(src).unwrap();
+        assert_eq!(decoder.channels(), 2);
+        assert_eq!(decoder.sample_rate(), 44_100);
+        assert_eq!(decoder.by_ref().take(4096).count(), 4096);
+        decoder.try_seek(Duration::from_millis(100)).unwrap();
+        assert!(decoder.next().is_some());
+    }
+
+    #[test]
+    fn cached_aac_file_preserves_length_for_mp4_decoder() {
+        let path = std::env::temp_dir().join(format!("wavify-aac-test-{}.mp4", std::process::id()));
+        std::fs::write(&path, AAC_SILENCE).unwrap();
+        let result = decode_cached_file(&path).map(|decoder| decoder.take(4096).count());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(result.unwrap(), 4096);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in SoundCloud session and network access"]
+    async fn live_stream_decodes_audio() {
+        let settings = crate::config::Settings::load();
+        let tracks: Vec<crate::api::Track> =
+            serde_json::from_slice(&std::fs::read(crate::config::history_path()).unwrap()).unwrap();
+        let auth = crate::auth::Auth::new(&settings).unwrap();
+        let access = auth.access().await.unwrap();
+        let api = crate::api::Api::new(auth.http().clone(), &settings).with_access(Some(access));
+        let source = api
+            .resolve_stream_track(&tracks[0], api.client_id(), "highest")
+            .await
+            .unwrap();
+        let mut urls = Vec::new();
+        match source {
+            crate::api::StreamSource::Single(url) => urls.push(url),
+            crate::api::StreamSource::Chunks { init, chunks } => {
+                urls.extend(init);
+                urls.extend(chunks.into_iter().take(2));
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let client = blocking_client(None);
+            let mut data = Vec::new();
+            for url in urls {
+                let response = client.get(url).send().unwrap().error_for_status().unwrap();
+                let bytes = response.bytes().unwrap();
+                println!("downloaded {} audio bytes", bytes.len());
+                data.extend_from_slice(&bytes);
+            }
+            let src = PipeSource {
+                buf: Arc::new(Mutex::new(data)),
+                pos: 0,
+                done: Arc::new(AtomicBool::new(true)),
+                generation: Arc::new(AtomicU64::new(1)),
+                my_gen: 1,
+                probed: Arc::new(AtomicBool::new(false)),
+            };
+            let mut decoder = open_decoder(src).unwrap();
+            let samples: Vec<_> = decoder.by_ref().take(48_000).collect();
+            assert_eq!(samples.len(), 48_000, "must decode audible frames");
+            assert!(samples.iter().any(|&sample| sample != 0));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in session, network access, and an audio output device"]
+    async fn live_player_stream_advances() {
+        let settings = crate::config::Settings::load();
+        let tracks: Vec<crate::api::Track> =
+            serde_json::from_slice(&std::fs::read(crate::config::history_path()).unwrap()).unwrap();
+        let auth = crate::auth::Auth::new(&settings).unwrap();
+        let access = auth.access().await.unwrap();
+        let api = crate::api::Api::new(auth.http().clone(), &settings).with_access(Some(access));
+        let source = api
+            .resolve_stream_track(&tracks[0], api.client_id(), "highest")
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            let player = spawn().unwrap();
+            // Exercise the actual output, DSP, sink, loader and playback clock
+            // without playing a second song over the user's app.
+            player.send(PlayerCommand::SetVolume(0.0));
+            player.send(match source {
+                crate::api::StreamSource::Single(url) => PlayerCommand::PlaySingle {
+                    track_id: None,
+                    url,
+                    proxy: None,
+                },
+                crate::api::StreamSource::Chunks { init, chunks } => PlayerCommand::PlayChunks {
+                    track_id: None,
+                    init,
+                    chunks,
+                    proxy: None,
+                },
+            });
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut position = 0;
+            while Instant::now() < deadline {
+                position = player.pos_ms.load(Ordering::Relaxed);
+                if position >= 1_000 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            player.send(PlayerCommand::Stop);
+            assert!(position >= 1_000, "actual playback stalled at {position}ms");
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn end_relative_seek_waits_for_final_pipe_length() {
@@ -1082,11 +1394,62 @@ mod tests {
             done,
             generation,
             my_gen: 1,
+            probed: Arc::new(AtomicBool::new(false)),
         };
         assert_eq!(src.seek(SeekFrom::End(-1)).unwrap(), 5);
         let mut last = [0; 1];
         assert_eq!(src.read(&mut last).unwrap(), 1);
         assert_eq!(&last, b"f");
         loader.join().unwrap();
+    }
+
+    #[test]
+    fn test_pipesource_seek_start_and_current() {
+        let buf = Arc::new(Mutex::new(b"0123456789".to_vec()));
+        let done = Arc::new(AtomicBool::new(true));
+        let generation = Arc::new(AtomicU64::new(1));
+        let mut src = PipeSource {
+            buf,
+            pos: 0,
+            done,
+            generation,
+            my_gen: 1,
+            probed: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Seek from Start
+        assert_eq!(src.seek(SeekFrom::Start(4)).unwrap(), 4);
+        let mut b = [0u8; 2];
+        assert_eq!(src.read(&mut b).unwrap(), 2);
+        assert_eq!(&b, b"45");
+
+        // Seek from Current (+2)
+        assert_eq!(src.seek(SeekFrom::Current(2)).unwrap(), 8);
+        assert_eq!(src.read(&mut b).unwrap(), 2);
+        assert_eq!(&b, b"89");
+
+        // Seek from Current (-5)
+        assert_eq!(src.seek(SeekFrom::Current(-5)).unwrap(), 5);
+        assert_eq!(src.read(&mut b).unwrap(), 2);
+        assert_eq!(&b, b"56");
+    }
+
+    #[test]
+    fn test_player_shared_atomic_seek_guards() {
+        let sh = Shared::default();
+        assert!(!sh.is_seeking.load(Ordering::SeqCst));
+        assert_eq!(sh.last_seek_at_ms.load(Ordering::SeqCst), 0);
+
+        // Initiate seek
+        sh.is_seeking.store(true, Ordering::SeqCst);
+        sh.last_seek_at_ms.store(1700000000000, Ordering::SeqCst);
+        assert!(sh.is_seeking.load(Ordering::SeqCst));
+        assert_eq!(sh.last_seek_at_ms.load(Ordering::SeqCst), 1700000000000);
+
+        // Reset
+        sh.is_seeking.store(false, Ordering::SeqCst);
+        sh.last_seek_at_ms.store(0, Ordering::SeqCst);
+        assert!(!sh.is_seeking.load(Ordering::SeqCst));
+        assert_eq!(sh.last_seek_at_ms.load(Ordering::SeqCst), 0);
     }
 }

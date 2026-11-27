@@ -8,4 +8,6 @@
 # name: this needs the nightly toolchain, which the project already uses.)
 [target.x86_64-pc-windows-gnu]
 linker = "rust-lld"
-rustflags = ["-Clinker-flavor=gnu-lld", "-Zunstable-options"]
+rustflags = ["-Clinker-flavor=gnu-lld", "-Zunstable-options", "-Clink-arg=--stack=8388608"]
+
+

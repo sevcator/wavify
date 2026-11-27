@@ -2,6 +2,35 @@ use crate::api::*;
 use crate::config::*;
 use anyhow::Result;
 
+#[derive(Default)]
+struct SelfTestReport {
+    passed: usize,
+    failed: usize,
+}
+
+impl SelfTestReport {
+    fn record(&mut self, message: String) {
+        if message.starts_with("[FAIL]") {
+            self.failed += 1;
+        } else if message.starts_with("[PASS]") {
+            self.passed += 1;
+        }
+        crate::log!("{message}");
+    }
+
+    fn finish(&self) -> Result<()> {
+        crate::log!(
+            "selftest checks: {} passed, {} failed",
+            self.passed,
+            self.failed
+        );
+        if self.failed != 0 {
+            anyhow::bail!("{} selftest checks failed", self.failed);
+        }
+        Ok(())
+    }
+}
+
 /// Hidden selftest mode: exercises the API through the same code paths the
 /// UI uses and logs PASS/FAIL for each. Run: wavify.exe --selftest, reads
 /// only. Extra flags:
@@ -12,26 +41,141 @@ use anyhow::Result;
 ///                   elsewhere and on YouTube Music
 ///   --writes        reposts, comments, follows (visible to other people)
 pub async fn run() -> Result<()> {
-    crate::log!("=== wavify selftest ===");
+    let mut report = SelfTestReport::default();
+    macro_rules! report {
+        ($($args:tt)*) => { report.record(format!($($args)*)) };
+    }
+    report!("=== wavify selftest ===");
     let settings = Settings::load();
     let auth = crate::auth::Auth::new(&settings)?;
     let access = auth.access().await?;
     let api = Api::new(auth.http().clone(), &settings).with_access(Some(access.clone()));
-    let cid = CLIENT_ID.to_string();
+    let cid = api.client_id().to_string();
 
     let me = api.me(&access).await?;
-    crate::log!("[PASS] me: id={} username={}", me.id, me.username);
-    // the login window's token works on the mobile API; a browser
-    // session's doesn't, and SoundCloud blocks its writes
-    crate::log!(
-        "[INFO] sign-in can write: {}",
+    report!("[PASS] me: id={} username={}", me.id, me.username);
+    // A successful read verifies authentication, not write permission.
+    report!(
+        "[INFO] mobile authentication accepted: {}",
         if api.mobile_accepts(&access).await {
             "yes"
         } else {
-            "no (browser-session token)"
+            "no (request rejected or unavailable)"
         }
     );
     let me_id = me.id;
+
+    match api.user_profile_v2(me_id, &cid).await {
+        Ok(profile) if profile.user.is_some() => report!("[PASS] mobile profile/v2"),
+        Ok(_) => report!("[FAIL] mobile profile/v2: missing user"),
+        Err(e) => report!("[FAIL] mobile profile/v2: {e}"),
+    }
+    match api.search_autocomplete("travis scott", 5, &cid).await {
+        Ok(suggestions) => report!("[PASS] autocomplete: {} suggestions", suggestions.len()),
+        Err(e) => report!("[FAIL] autocomplete: {e}"),
+    }
+    match api.activities_count(&cid).await {
+        Ok(_) => report!("[PASS] activity count"),
+        Err(e) => report!("[FAIL] activity count: {e}"),
+    }
+
+    let seen_cursor = wavify::activity::ActivityStore::load()
+        .accounts
+        .get(&me_id)
+        .and_then(|account| account.seen_cursor.clone());
+    match api
+        .notifications_count(&access, seen_cursor.as_deref())
+        .await
+    {
+        Ok(count) => report!("[PASS] notification unread count: {count}"),
+        Err(error) => report!("[FAIL] notification unread count: {error}"),
+    }
+    let mut next_activity = None;
+    for filter in wavify::activity::ActivityFilter::ALL {
+        match api.my_activities(&access, 3, None, filter).await {
+            Ok(page) => {
+                if filter == wavify::activity::ActivityFilter::All {
+                    next_activity = page.next_cursor(None)?;
+                }
+                report!(
+                    "[PASS] notifications ({}): {} items",
+                    filter.label(),
+                    page.activities.len()
+                );
+            }
+            Err(error) => report!("[FAIL] notifications ({}): {error}", filter.label()),
+        }
+    }
+    if let Some(cursor) = next_activity {
+        match api
+            .my_activities(
+                &access,
+                3,
+                Some(&cursor),
+                wavify::activity::ActivityFilter::All,
+            )
+            .await
+        {
+            Ok(page) => report!(
+                "[PASS] notification pagination: {} items",
+                page.activities.len()
+            ),
+            Err(error) => report!("[FAIL] notification pagination: {error}"),
+        }
+    }
+    if let Ok(playlists) = api.user_playlists_posted(me_id, &cid, 1).await {
+        if let Some(playlist) = playlists.iter().find(|playlist| {
+            playlist
+                .user
+                .as_ref()
+                .is_some_and(|owner| owner.id == me_id)
+        }) {
+            match api.playlist_metadata(playlist.id, &cid).await {
+                Ok(metadata)
+                    if metadata.visibility().is_some()
+                        && metadata
+                            .user
+                            .as_ref()
+                            .is_some_and(|owner| owner.id == me_id) =>
+                {
+                    report!("[PASS] own playlist editor metadata")
+                }
+                Ok(_) => {
+                    report!("[FAIL] own playlist editor metadata: missing owner or visibility")
+                }
+                Err(error) => report!("[FAIL] own playlist editor metadata: {error}"),
+            }
+        } else {
+            report!("[SKIP] editor metadata: no own playlist is available");
+        }
+    }
+
+    // Profile social lists must retain their continuation URLs.
+    for (name, result) in [
+        ("followers", api.user_followers_page(3685019, &cid, 5).await),
+        ("following", api.user_followings_page(me_id, &cid, 5).await),
+    ] {
+        match result {
+            Ok(page) => {
+                report!(
+                    "[PASS] profile {name} page: {} users",
+                    page.collection.len()
+                );
+                if let Some(cursor) = page.next_href {
+                    match api.users_next(&cursor, &cid).await {
+                        Ok(next) => report!(
+                            "[PASS] profile {name} pagination: {} users",
+                            next.collection.len()
+                        ),
+                        Err(error) => report!("[FAIL] profile {name} pagination: {error}"),
+                    }
+                } else {
+                    report!("[SKIP] profile {name} pagination: no second page is available");
+                }
+            }
+            Err(error) => report!("[FAIL] profile {name} page: {error}"),
+        }
+    }
 
     // --- READS ---
     match api.mixed_selections(&cid).await {
@@ -41,9 +185,9 @@ pub async fn run() -> Result<()> {
                 .and_then(|c| c.as_array())
                 .map(|a| a.len())
                 .unwrap_or(0);
-            crate::log!("[PASS] mixed-selections: {} sections", n);
+            report!("[PASS] mixed-selections: {} sections", n);
         }
-        Err(e) => crate::log!("[FAIL] mixed-selections: {e}"),
+        Err(e) => report!("[FAIL] mixed-selections: {e}"),
     }
     for tag in ["Hip-Hop & Rap", "digicore"] {
         match api.search_tracks_tagged(tag, &cid, 10).await {
@@ -59,115 +203,115 @@ pub async fn run() -> Result<()> {
                                 .is_some_and(|g| g.to_lowercase().contains(&low))
                     })
                     .count();
-                crate::log!(
+                report!(
                     "[PASS] tag search \"{tag}\": {} tracks, {tagged} carry the tag",
                     l.collection.len()
                 );
             }
-            Err(e) => crate::log!("[FAIL] tag search \"{tag}\": {e}"),
+            Err(e) => report!("[FAIL] tag search \"{tag}\": {e}"),
         }
     }
     match api.search_tracks("travis scott", &cid, 5).await {
         Ok(l) => {
             let first = list_collection_track_id(&l);
-            crate::log!(
+            report!(
                 "[PASS] search: {} results (first id {})",
                 l.collection.len(),
                 first
             );
         }
-        Err(e) => crate::log!("[FAIL] search: {e}"),
+        Err(e) => report!("[FAIL] search: {e}"),
     }
     match api.all_user_likes(me_id, &cid, 200).await {
-        Ok(v) => crate::log!("[PASS] my likes: {} tracks", v.len()),
-        Err(e) => crate::log!("[FAIL] my likes: {e}"),
+        Ok(v) => report!("[PASS] my likes: {} tracks", v.len()),
+        Err(e) => report!("[FAIL] my likes: {e}"),
     }
     match api.user_likes(me_id, &cid, 20).await {
-        Ok(v) => crate::log!("[PASS] other-user likes list: {} items", v.len()),
-        Err(e) => crate::log!("[FAIL] other-user likes: {e}"),
+        Ok(v) => report!("[PASS] other-user likes list: {} items", v.len()),
+        Err(e) => report!("[FAIL] other-user likes: {e}"),
     }
     match api.user_top_tracks(3685019, &cid).await {
-        Ok(v) => crate::log!("[PASS] user top-tracks: {} items", v.len()),
-        Err(e) => crate::log!("[FAIL] user top-tracks: {e}"),
+        Ok(v) => report!("[PASS] user top-tracks: {} items", v.len()),
+        Err(e) => report!("[FAIL] user top-tracks: {e}"),
     }
     match api.user_playlists_posted(3685019, &cid, 1).await {
-        Ok(v) => crate::log!("[PASS] user playlists posted: {} items", v.len()),
-        Err(e) => crate::log!("[FAIL] user playlists posted: {e}"),
+        Ok(v) => report!("[PASS] user playlists posted: {} items", v.len()),
+        Err(e) => report!("[FAIL] user playlists posted: {e}"),
     }
     match api.user_liked_playlists(me_id, &cid).await {
-        Ok(v) => crate::log!("[PASS] liked playlists: {} items", v.len()),
-        Err(e) => crate::log!("[FAIL] liked playlists: {e}"),
+        Ok(v) => report!("[PASS] liked playlists: {} items", v.len()),
+        Err(e) => report!("[FAIL] liked playlists: {e}"),
     }
-    {
-        let s = api.my_following_ids(&access, me_id).await;
-        crate::log!("[PASS] my following ids: {} users", s.len());
+    match api.my_following_ids(&access, me_id).await {
+        Ok(s) => report!("[PASS] my following ids: {} users", s.len()),
+        Err(e) => report!("[FAIL] my following ids: {e}"),
     }
     match api.related(2162751417, &cid).await {
-        Ok(l) => crate::log!("[PASS] related: {} tracks", l.collection.len()),
-        Err(e) => crate::log!("[FAIL] related: {e}"),
+        Ok(l) => report!("[PASS] related: {} tracks", l.collection.len()),
+        Err(e) => report!("[FAIL] related: {e}"),
     }
     match api.waveform(2162751417, &cid).await {
-        Ok(s) => crate::log!("[PASS] waveform: {} samples", s.len()),
-        Err(e) => crate::log!("[FAIL] waveform: {e}"),
+        Ok(s) => report!("[PASS] waveform: {} samples", s.len()),
+        Err(e) => report!("[FAIL] waveform: {e}"),
     }
     match api.comments(2162751417, &cid, 5).await {
-        Ok((list, next)) => crate::log!(
+        Ok((list, next)) => report!(
             "[PASS] comments: {} items, more={}",
             list.len(),
             next.is_some()
         ),
-        Err(e) => crate::log!("[FAIL] comments: {e}"),
+        Err(e) => report!("[FAIL] comments: {e}"),
     }
     match api.station_for_track(2162751417, &cid).await {
-        Ok((tracks, _)) => crate::log!("[PASS] track radio: {} tracks", tracks.len()),
-        Err(e) => crate::log!("[FAIL] track radio: {e}"),
+        Ok((tracks, _)) => report!("[PASS] track radio: {} tracks", tracks.len()),
+        Err(e) => report!("[FAIL] track radio: {e}"),
     }
     match api.station_for_artist(3685019, &cid).await {
-        Ok((tracks, _)) => crate::log!("[PASS] artist radio: {} tracks", tracks.len()),
-        Err(e) => crate::log!("[FAIL] artist radio: {e}"),
+        Ok((tracks, _)) => report!("[PASS] artist radio: {} tracks", tracks.len()),
+        Err(e) => report!("[FAIL] artist radio: {e}"),
     }
     match api.user_reposts(3685019, &cid).await {
-        Ok(v) => crate::log!("[PASS] user reposts: {} tracks", v.len()),
-        Err(e) => crate::log!("[FAIL] user reposts: {e}"),
+        Ok(v) => report!("[PASS] user reposts: {} tracks", v.len()),
+        Err(e) => report!("[FAIL] user reposts: {e}"),
     }
-    {
-        let ids = api.my_liked_playlist_ids(&access, me_id).await;
-        crate::log!("[PASS] my liked playlist ids: {} entries", ids.len());
+    match api.my_liked_playlist_ids(&access, me_id).await {
+        Ok(ids) => report!("[PASS] my liked playlist ids: {} entries", ids.len()),
+        Err(e) => report!("[FAIL] my liked playlist ids: {e}"),
     }
     match api.user_liked_playlists(me_id, &cid).await {
-        Ok(v) => crate::log!("[PASS] liked playlists list: {} items", v.len()),
-        Err(e) => crate::log!("[FAIL] liked playlists list: {e}"),
+        Ok(v) => report!("[PASS] liked playlists list: {} items", v.len()),
+        Err(e) => report!("[FAIL] liked playlists list: {e}"),
     }
     match api
         .search_tracks_next("https://api-v2.soundcloud.com/search/tracks?q=test&limit=5&offset=0")
         .await
     {
-        Ok(l) => crate::log!("[PASS] search next: {} tracks", l.collection.len()),
-        Err(e) => crate::log!("[FAIL] search next: {e}"),
+        Ok(l) => report!("[PASS] search next: {} tracks", l.collection.len()),
+        Err(e) => report!("[FAIL] search next: {e}"),
     }
     match api.tracks_by_ids(&[2162751417, 2111714670], &cid).await {
-        Ok(v) => crate::log!("[PASS] tracks_by_ids: {} tracks", v.len()),
-        Err(e) => crate::log!("[FAIL] tracks_by_ids: {e}"),
+        Ok(v) => report!("[PASS] tracks_by_ids: {} tracks", v.len()),
+        Err(e) => report!("[FAIL] tracks_by_ids: {e}"),
     }
     match api.playlist(1780168458, &cid).await {
-        Ok(p) => crate::log!(
+        Ok(p) => report!(
             "[PASS] playlist detail: \"{}\" ({} tracks)",
             p.title,
             p.tracks.as_ref().map(|t| t.len()).unwrap_or(0)
         ),
-        Err(e) => crate::log!("[FAIL] playlist detail: {e}"),
+        Err(e) => report!("[FAIL] playlist detail: {e}"),
     }
     // --bypass-check: find a working public proxy and resolve a track
     // through it (anonymously), as "Bypass unavailability" does.
     if std::env::args().any(|a| a == "--bypass-check") {
         let started = std::time::Instant::now();
         match crate::proxy_pool::resolve_via_proxies(2162751417, "hls").await {
-            Ok((src, proxy)) => crate::log!(
+            Ok((src, proxy)) => report!(
                 "[PASS] bypass: resolved via {proxy} in {:.1}s: {}",
                 started.elapsed().as_secs_f32(),
                 src.describe()
             ),
-            Err(e) => crate::log!(
+            Err(e) => report!(
                 "[FAIL] bypass: {e} ({:.1}s)",
                 started.elapsed().as_secs_f32()
             ),
@@ -197,14 +341,14 @@ pub async fn run() -> Result<()> {
                 }
             }
         }
-        crate::log!("full-check: {} Go+ tracks", go_plus.len());
+        report!("full-check: {} Go+ tracks", go_plus.len());
         let mut found = 0;
         for t in &go_plus {
             let started = std::time::Instant::now();
             match crate::alt_source::find_on_youtube_music(t).await {
                 Ok(song) => {
                     found += 1;
-                    crate::log!(
+                    report!(
                         "[PASS] youtube music for \"{}\": {} ({}s, video {}) in {:.1}s",
                         t.title,
                         song.label,
@@ -213,10 +357,10 @@ pub async fn run() -> Result<()> {
                         started.elapsed().as_secs_f32()
                     );
                 }
-                Err(e) => crate::log!("[MISS] \"{}\": youtube music: {e}", t.title),
+                Err(e) => report!("[MISS] \"{}\": youtube music: {e}", t.title),
             }
         }
-        crate::log!("full-check: {found} of {} found", go_plus.len());
+        report!("full-check: {found} of {} found", go_plus.len());
     }
     // quick reactions (GraphQL), the first two minutes of a popular track
     let secs: Vec<u64> = (0..120).collect();
@@ -230,18 +374,18 @@ pub async fn run() -> Result<()> {
                 for r in &v {
                     *per.entry(r.second).or_default() += 1;
                 }
-                crate::log!(
+                report!(
                     "[PASS] reactions (up to {per_second}/s): {} in 0-120s, at most {} in one second",
                     v.len(),
                     per.values().max().copied().unwrap_or(0),
                 )
             }
-            Err(e) => crate::log!("[FAIL] reactions (up to {per_second}/s): {e}"),
+            Err(e) => report!("[FAIL] reactions (up to {per_second}/s): {e}"),
         }
     }
     match api.resolve_stream(2162751417, &cid, "hls").await {
-        Ok(ref s) => crate::log!("[PASS] stream resolve: {}", s.describe()),
-        Err(e) => crate::log!("[FAIL] stream resolve: {e}"),
+        Ok(ref s) => report!("[PASS] stream resolve: {}", s.describe()),
+        Err(e) => report!("[FAIL] stream resolve: {e}"),
     }
 
     // --- WRITES (safe toggles, restore state) ---
@@ -257,7 +401,7 @@ pub async fn run() -> Result<()> {
         .await?
         {
             Ok((tok, refresh, _)) => {
-                crate::log!(
+                report!(
                     "[PASS] android token from cookies (refresh token: {})",
                     refresh.is_some()
                 );
@@ -267,7 +411,7 @@ pub async fn run() -> Result<()> {
                 )
             }
             Err(e) => {
-                crate::log!("[FAIL] android token from cookies: {e}");
+                report!("[FAIL] android token from cookies: {e}");
                 (api, access)
             }
         }
@@ -279,23 +423,23 @@ pub async fn run() -> Result<()> {
         let liked = |v: &Vec<Track>| v.iter().any(|t| t.id == tid);
         let before = api.user_likes(me_id, &cid, 50).await.unwrap_or_default();
         if liked(&before) {
-            crate::log!("[SKIP] like check: track {tid} is already liked");
+            report!("[SKIP] like check: track {tid} is already liked");
         } else {
             match api.like_track(&access, me_id, tid).await {
-                Ok(()) => crate::log!("[PASS] like"),
-                Err(e) => crate::log!("[FAIL] like: {e}"),
+                Ok(()) => report!("[PASS] like"),
+                Err(e) => report!("[FAIL] like: {e}"),
             }
             let after = api.user_likes(me_id, &cid, 50).await.unwrap_or_default();
-            crate::log!(
+            report!(
                 "[{}] like visible in likes",
                 if liked(&after) { "PASS" } else { "FAIL" }
             );
             match api.unlike_track(&access, me_id, tid).await {
-                Ok(()) => crate::log!("[PASS] unlike"),
-                Err(e) => crate::log!("[FAIL] unlike: {e}"),
+                Ok(()) => report!("[PASS] unlike"),
+                Err(e) => report!("[FAIL] unlike: {e}"),
             }
             let restored = api.user_likes(me_id, &cid, 50).await.unwrap_or_default();
-            crate::log!(
+            report!(
                 "[{}] like removed again",
                 if liked(&restored) { "FAIL" } else { "PASS" }
             );
@@ -304,25 +448,25 @@ pub async fn run() -> Result<()> {
     // Reposts, comments and follows are visible to other people (feeds,
     // notifications), so they only run when asked for with --writes.
     if !std::env::args().any(|a| a == "--writes") {
-        crate::log!("[SKIP] write tests (pass --writes to run them)");
-        crate::log!("=== selftest done ===");
-        return Ok(());
+        report!("[SKIP] write tests (pass --writes to run them)");
+        report!("=== selftest done ===");
+        return report.finish();
     }
     // 1. repost toggle on a random recent track
     let test_track = api.track(2162751417, &cid).await?;
-    crate::log!(
+    report!(
         "--- write tests on track {} (\"{}\") ---",
         test_track.id,
         test_track.title
     );
 
     match api.repost_track(&access, me_id, test_track.id).await {
-        Ok(()) => crate::log!("[PASS] repost"),
-        Err(e) => crate::log!("[FAIL] repost: {e}"),
+        Ok(()) => report!("[PASS] repost"),
+        Err(e) => report!("[FAIL] repost: {e}"),
     }
     match api.unrepost_track(&access, me_id, test_track.id).await {
-        Ok(()) => crate::log!("[PASS] unrepost"),
-        Err(e) => crate::log!("[FAIL] unrepost: {e}"),
+        Ok(()) => report!("[PASS] unrepost"),
+        Err(e) => report!("[FAIL] unrepost: {e}"),
     }
 
     // 2. like toggle (test on a track NOT already liked)
@@ -333,22 +477,22 @@ pub async fn run() -> Result<()> {
         .unwrap_or(false);
     if !was_liked {
         match api.like_track(&access, me_id, test_track.id).await {
-            Ok(()) => crate::log!("[PASS] like"),
-            Err(e) => crate::log!("[FAIL] like: {e}"),
+            Ok(()) => report!("[PASS] like"),
+            Err(e) => report!("[FAIL] like: {e}"),
         }
         match api.unlike_track(&access, me_id, test_track.id).await {
-            Ok(()) => crate::log!("[PASS] unlike"),
-            Err(e) => crate::log!("[FAIL] unlike: {e}"),
+            Ok(()) => report!("[PASS] unlike"),
+            Err(e) => report!("[FAIL] unlike: {e}"),
         }
     } else {
-        crate::log!("[SKIP] like toggle (track already liked, testing unlike+relike)");
+        report!("[SKIP] like toggle (track already liked, testing unlike+relike)");
         match api.unlike_track(&access, me_id, test_track.id).await {
-            Ok(()) => crate::log!("[PASS] unlike"),
-            Err(e) => crate::log!("[FAIL] unlike: {e}"),
+            Ok(()) => report!("[PASS] unlike"),
+            Err(e) => report!("[FAIL] unlike: {e}"),
         }
         match api.like_track(&access, me_id, test_track.id).await {
-            Ok(()) => crate::log!("[PASS] relike"),
-            Err(e) => crate::log!("[FAIL] relike: {e}"),
+            Ok(()) => report!("[PASS] relike"),
+            Err(e) => report!("[FAIL] relike: {e}"),
         }
     }
 
@@ -358,81 +502,79 @@ pub async fn run() -> Result<()> {
         .await
     {
         Ok(c) => {
-            crate::log!("[PASS] comment posted id={}", c.id);
+            report!("[PASS] comment posted id={}", c.id);
             match api.delete_comment(&access, c.id).await {
-                Ok(()) => crate::log!("[PASS] comment deleted"),
-                Err(e) => crate::log!("[FAIL] comment delete: {e}"),
+                Ok(()) => report!("[PASS] comment deleted"),
+                Err(e) => report!("[FAIL] comment delete: {e}"),
             }
         }
-        Err(e) => crate::log!("[FAIL] comment post: {e}"),
+        Err(e) => report!("[FAIL] comment post: {e}"),
     }
 
     // 4. follow / unfollow (use a big artist account)
     let follow_target = 3685019;
-    let already = api.is_following(&access, me_id, follow_target).await;
-    crate::log!(
+    let already = api.is_following(&access, me_id, follow_target).await?;
+    report!(
         "follow check (GET /users/{}/followings/ids) returned {}",
         me_id,
         already
     );
     if already {
         match api.unfollow_user(&access, follow_target).await {
-            Ok(()) => crate::log!("[PASS] unfollow"),
-            Err(e) => crate::log!("[FAIL] unfollow: {e}"),
+            Ok(()) => report!("[PASS] unfollow"),
+            Err(e) => report!("[FAIL] unfollow: {e}"),
         }
         match api.follow_user(&access, follow_target).await {
-            Ok(()) => crate::log!("[PASS] follow"),
-            Err(e) => crate::log!("[FAIL] follow: {e}"),
+            Ok(()) => report!("[PASS] follow"),
+            Err(e) => report!("[FAIL] follow: {e}"),
         }
     } else {
         match api.follow_user(&access, follow_target).await {
-            Ok(()) => crate::log!("[PASS] follow"),
-            Err(e) => crate::log!("[FAIL] follow: {e}"),
+            Ok(()) => report!("[PASS] follow"),
+            Err(e) => report!("[FAIL] follow: {e}"),
         }
         match api.unfollow_user(&access, follow_target).await {
-            Ok(()) => crate::log!("[PASS] unfollow"),
-            Err(e) => crate::log!("[FAIL] unfollow: {e}"),
+            Ok(()) => report!("[PASS] unfollow"),
+            Err(e) => report!("[FAIL] unfollow: {e}"),
         }
     }
 
     // 5. playlist like toggle
-    match api.user_liked_playlists(me_id, &cid).await {
-        Ok(list) => {
-            crate::log!("liked playlists right now: {}", list.len());
-            // test on any playlist from top playlists
-            match api.mixed_selections(&cid).await {
-                Ok(v) => {
-                    // find first playlist id in payload
-                    let pid = find_first_playlist_id(&v);
-                    if let Some(pid) = pid {
-                        match api.like_playlist(&access, me_id, pid).await {
-                            Ok(()) => crate::log!("[PASS] playlist like (id {pid})"),
-                            Err(e) => crate::log!("[FAIL] playlist like: {e}"),
-                        }
-                        match api.unlike_playlist(&access, me_id, pid).await {
-                            Ok(()) => crate::log!("[PASS] playlist unlike"),
-                            Err(e) => crate::log!("[FAIL] playlist unlike: {e}"),
-                        }
-                    }
+    if let Ok(list) = api.user_liked_playlists(me_id, &cid).await {
+        report!("liked playlists right now: {}", list.len());
+        // test on any playlist from top playlists
+        if let Ok(v) = api.mixed_selections(&cid).await {
+            // find first playlist id in payload
+            let pid = find_first_playlist_id(&v);
+            if let Some(pid) = pid {
+                match api.like_playlist(&access, me_id, pid).await {
+                    Ok(()) => report!("[PASS] playlist like (id {pid})"),
+                    Err(e) => report!("[FAIL] playlist like: {e}"),
                 }
-                Err(_) => {}
+                match api.unlike_playlist(&access, me_id, pid).await {
+                    Ok(()) => report!("[PASS] playlist unlike"),
+                    Err(e) => report!("[FAIL] playlist unlike: {e}"),
+                }
             }
         }
-        Err(_) => {}
     }
 
     // 6. artist radio station
     match api.station_for_artist(3685019, &cid).await {
-        Ok((tracks, _)) => crate::log!("[PASS] artist station: {} tracks", tracks.len()),
-        Err(e) => crate::log!("[FAIL] artist station: {e}"),
+        Ok((tracks, _)) => report!("[PASS] artist station: {} tracks", tracks.len()),
+        Err(e) => report!("[FAIL] artist station: {e}"),
     }
 
-    crate::log!("=== selftest done ===");
-    Ok(())
+    report!("=== selftest done ===");
+    report.finish()
 }
 
-fn list_collection_track_id(_l: &ApiList<Track>) -> i64 {
-    0
+fn list_collection_track_id(list: &ApiList<Track>) -> i64 {
+    list.collection
+        .iter()
+        .find(|track| track.id > 0)
+        .map(|track| track.id)
+        .unwrap_or(0)
 }
 
 fn find_first_playlist_id(v: &serde_json::Value) -> Option<i64> {
@@ -457,4 +599,38 @@ fn find_first_playlist_id(v: &serde_json::Value) -> Option<i64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_failure_after_successes_cannot_exit_successfully() {
+        let mut report = SelfTestReport::default();
+        report.record("[PASS] successful request".into());
+        report.record("[FAIL] failed request".into());
+        report.record("[SKIP] writes".into());
+        assert!(report.finish().is_err());
+        assert_eq!((report.passed, report.failed), (1, 1));
+    }
+
+    #[test]
+    fn successful_selftest_reports_and_actual_search_ids_are_preserved() {
+        let mut report = SelfTestReport::default();
+        report.record("[PASS] successful request".into());
+        report.record("[SKIP] writes".into());
+        assert!(report.finish().is_ok());
+        let list = ApiList {
+            collection: vec![
+                Track::default(),
+                Track {
+                    id: 42,
+                    ..Default::default()
+                },
+            ],
+            next_href: None,
+        };
+        assert_eq!(list_collection_track_id(&list), 42);
+    }
 }

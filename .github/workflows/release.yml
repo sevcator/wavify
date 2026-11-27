@@ -55,11 +55,6 @@ jobs:
         run: |
           $buildDir = 'target/x86_64-pc-windows-gnu/release'
           if (-not (Test-Path "$buildDir/wavify.exe")) { throw 'Release executable was not produced' }
-          $loader = Get-ChildItem 'target/x86_64-pc-windows-gnu/release/build/webview2-com-sys' -Filter WebView2Loader.dll -Recurse |
-            Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } |
-            Select-Object -First 1
-          if (-not $loader) { throw 'The x64 WebView2Loader.dll was not produced by the build' }
-          Copy-Item -LiteralPath $loader.FullName -Destination "$buildDir/WebView2Loader.dll" -Force
           New-Item -ItemType Directory -Force dist | Out-Null
           Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile 'dist/MicrosoftEdgeWebview2Setup.exe'
 
